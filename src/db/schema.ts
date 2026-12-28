@@ -7,6 +7,8 @@ import {
   boolean,
   pgEnum,
   real,
+  integer,
+  jsonb,
   index,
   uniqueIndex,
   check,
@@ -230,3 +232,97 @@ export const meetingTaskAudit = pgTable("meeting_task_audit", {
   newValue: text("new_value"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
+
+// Slack notification destinations and delivery logs (issue #218).
+// Scoped to the workspace/account owner (`userId`) until organization
+// workspaces (#211) are merged, mirroring `meetings` and `meetingTasks`.
+export const slackIntegrationAuthMode = pgEnum("slack_integration_auth_mode", [
+  "webhook",
+  "oauth",
+]);
+
+export const slackIntegrationStatus = pgEnum("slack_integration_status", [
+  "active",
+  "revoked",
+]);
+
+export const slackDeliveryStatus = pgEnum("slack_delivery_status", [
+  "pending",
+  "sent",
+  "failed",
+  "skipped",
+]);
+
+export const slackIntegrations = pgTable(
+  "slack_integrations",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    authMode: slackIntegrationAuthMode("auth_mode").notNull(),
+    status: slackIntegrationStatus("status").notNull().default("active"),
+    teamId: text("team_id"),
+    teamName: text("team_name"),
+    channelId: text("channel_id"),
+    channelName: text("channel_name"),
+    maskedDestination: text("masked_destination").notNull(),
+    encryptedCredentials: text("encrypted_credentials").notNull(),
+    enabledEvents: jsonb("enabled_events")
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    revokedAt: timestamp("revoked_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("slack_integrations_user_status_idx").on(table.userId, table.status),
+  ]
+);
+
+export const slackNotificationDeliveries = pgTable(
+  "slack_notification_deliveries",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    integrationId: text("integration_id")
+      .notNull()
+      .references(() => slackIntegrations.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    meetingId: text("meeting_id").references(() => meetings.id, {
+      onDelete: "set null",
+    }),
+    eventType: text("event_type").notNull(),
+    dedupKey: text("dedup_key").notNull(),
+    status: slackDeliveryStatus("status").notNull().default("pending"),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    httpStatus: integer("http_status"),
+    errorMessage: text("error_message"),
+    eventContext: jsonb("event_context").$type<Record<string, unknown>>(),
+    payloadPreview: jsonb("payload_preview").$type<Record<string, unknown>>(),
+    lastAttemptAt: timestamp("last_attempt_at"),
+    sentAt: timestamp("sent_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("slack_deliveries_integration_dedup_idx").on(
+      table.integrationId,
+      table.dedupKey
+    ),
+    index("slack_deliveries_user_created_idx").on(
+      table.userId,
+      table.createdAt
+    ),
+    index("slack_deliveries_integration_status_idx").on(
+      table.integrationId,
+      table.status
+    ),
+  ]
+);

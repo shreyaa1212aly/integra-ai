@@ -34,6 +34,7 @@ import { fetchTranscriptText, parseTranscript, TranscriptError } from "./fetch-t
 import { withRegularStreamRole } from "./stream-user";
 import { toTranscriptTRPCError } from "./transcript-trpc-error";
 import { inngest } from "@/inngest/client";
+import { emitSlackLifecycleNotification } from "@/modules/notifications/server/slack-dispatch";
 import { SUMMARY_FAILURE_MESSAGE } from "../utils/summary-processing";
 import {
   buildDecisionItemUpdate,
@@ -510,6 +511,13 @@ export const meetingsRouter = createTRPCRouter({
         });
       }
 
+      await emitSlackLifecycleNotification({
+        eventType: "meeting.cancelled",
+        userId: ctx.auth.user.id,
+        meetingId: cancelledMeeting.id ?? input.id,
+        meetingName: cancelledMeeting.name ?? "Untitled meeting",
+      });
+
       return cancelledMeeting;
     }),
   remove: protectedProcedure
@@ -704,6 +712,23 @@ export const meetingsRouter = createTRPCRouter({
         if (!createdMeeting) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
         }
+
+        const scheduledAtIso =
+          createdMeeting.scheduledAt instanceof Date &&
+          !Number.isNaN(createdMeeting.scheduledAt.getTime())
+            ? createdMeeting.scheduledAt.toISOString()
+            : typeof createdMeeting.scheduledAt === "string"
+              ? createdMeeting.scheduledAt
+              : null;
+
+        await emitSlackLifecycleNotification({
+          eventType: "meeting.created",
+          userId: ctx.auth.user.id,
+          meetingId: createdMeeting.id ?? meetingId,
+          meetingName: createdMeeting.name ?? input.name,
+          scheduledAt: scheduledAtIso,
+        });
+
         return createdMeeting;
       } catch (error) {
         try {

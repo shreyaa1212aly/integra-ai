@@ -17,6 +17,7 @@ import {
   filterNewDecisionItems,
   resolveDecisionOwner,
 } from "@/modules/meetings/server/decision-items";
+import { emitSlackLifecycleNotification } from "@/modules/notifications/server/slack-dispatch";
 
 const SUMMARY_TRANSCRIPT_TIMEOUT_MS = 30_000;
 
@@ -161,8 +162,8 @@ export const meetingsProcessing = inngest.createFunction(
     );
 
     const summaryText = (output[0] as TextMessage).content as string;
-    await step.run("save-summary", async () => {
-      await db
+    const savedMeeting = await step.run("save-summary", async () => {
+      const [updated] = await db
         .update(meetings)
         .set({
           summary: summaryText,
@@ -173,7 +174,43 @@ export const meetingsProcessing = inngest.createFunction(
             eq(meetings.id, event.data.meetingId),
             eq(meetings.status, "processing")
           )
-        );
+        )
+        .returning({
+          id: meetings.id,
+          startedAt: meetings.startedAt,
+          endedAt: meetings.endedAt,
+        });
+
+      return updated ?? null;
+    });
+
+    // Slack notification dispatch is isolated from meeting summary processing
+    // so any queueing failure cannot mark a completed meeting as failed.
+    await step.run("notify-meeting-completed", async () => {
+      if (!savedMeeting || !meetingContext) {
+        return { enqueued: false };
+      }
+
+      const durationSeconds =
+        savedMeeting.startedAt && savedMeeting.endedAt
+          ? Math.max(
+              0,
+              Math.round(
+                (new Date(savedMeeting.endedAt).getTime() -
+                  new Date(savedMeeting.startedAt).getTime()) /
+                  1000
+              )
+            )
+          : null;
+
+      return emitSlackLifecycleNotification({
+        eventType: "meeting.completed",
+        userId: meetingContext.userId,
+        meetingId: savedMeeting.id,
+        meetingName: meetingContext.name,
+        durationSeconds,
+        summaryPreview: summaryText,
+      });
     });
 
     // Decision register extraction runs only after the markdown summary is

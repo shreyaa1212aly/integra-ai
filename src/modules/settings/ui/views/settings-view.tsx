@@ -27,6 +27,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { GeneratedAvatar } from "@/components/generated-avatar";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { SlackNotificationsCard } from "@/modules/settings/ui/components/slack-notifications-card";
 
 export interface SessionRecord {
   id: string;
@@ -46,12 +47,14 @@ interface SettingsViewProps {
   };
   currentSessionToken: string;
   initialSessions: SessionRecord[];
+  initialSlackStatus?: string;
 }
 
 export const SettingsView = ({
   user,
   currentSessionToken,
   initialSessions,
+  initialSlackStatus,
 }: SettingsViewProps) => {
   const router = useRouter();
 
@@ -420,6 +423,8 @@ export const SettingsView = ({
           )}
         </CardContent>
       </Card>
+
+      <SlackNotificationsCard initialSlackStatus={initialSlackStatus} />
     </div>
   );
 };
