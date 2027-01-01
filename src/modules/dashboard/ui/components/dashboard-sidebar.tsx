@@ -2,7 +2,13 @@
 
 import Link from "next/link";
 import Image from "next/image";
-import { BotIcon, ListChecksIcon, StarIcon, VideoIcon } from "lucide-react";
+import {
+  BotIcon,
+  ListChecksIcon,
+  ListTodoIcon,
+  StarIcon,
+  VideoIcon,
+} from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { usePathname } from "next/navigation";

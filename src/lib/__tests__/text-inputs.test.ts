@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  AGENT_INSTRUCTIONS_MAX_LENGTH,
+  AGENT_NAME_MAX_LENGTH,
   agentsInsertSchema,
   agentsUpdateSchema,
 } from "@/modules/agents/schemas";
 import {
+  MEETING_NAME_MAX_LENGTH,
   meetingsInsertSchema,
   meetingsUpdateSchema,
 } from "@/modules/meetings/schemas";
@@ -64,6 +67,54 @@ for (const [action, agents, meetings] of [
     assert.equal(
       meetings.safeParse({ ...meeting, agenda: limit + "a" }).success,
       false,
+    );
+  });
+
+  test(`${action} validates agent and meeting text limits after trimming`, () => {
+    const agentNameLimit = "a".repeat(AGENT_NAME_MAX_LENGTH);
+    assert.equal(
+      agents.parse({ ...agent, name: ` ${agentNameLimit}\n` }).name,
+      agentNameLimit,
+    );
+    const overAgentName = agents.safeParse({
+      ...agent,
+      name: agentNameLimit + "a",
+    });
+    assert.equal(overAgentName.success, false);
+    assert.equal(
+      overAgentName.error.issues[0]?.message,
+      "Name must be 100 characters or fewer",
+    );
+
+    const instructionsLimit = "a".repeat(AGENT_INSTRUCTIONS_MAX_LENGTH);
+    assert.equal(
+      agents.parse({ ...agent, instructions: ` ${instructionsLimit}\n` })
+        .instructions,
+      instructionsLimit,
+    );
+    const overInstructions = agents.safeParse({
+      ...agent,
+      instructions: instructionsLimit + "a",
+    });
+    assert.equal(overInstructions.success, false);
+    assert.equal(
+      overInstructions.error.issues[0]?.message,
+      "Instructions must be 4,000 characters or fewer",
+    );
+
+    const meetingNameLimit = "a".repeat(MEETING_NAME_MAX_LENGTH);
+    assert.equal(
+      meetings.parse({ ...meeting, name: ` ${meetingNameLimit}\n` }).name,
+      meetingNameLimit,
+    );
+    const overMeetingName = meetings.safeParse({
+      ...meeting,
+      name: meetingNameLimit + "a",
+    });
+    assert.equal(overMeetingName.success, false);
+    assert.equal(
+      overMeetingName.error.issues[0]?.message,
+      "Name must be 200 characters or fewer",
     );
   });
 }

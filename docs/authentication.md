@@ -1,6 +1,6 @@
 # Better Auth Authentication and Sessions
 
-This guide describes the authentication implementation currently in Integra.AI. It is based on the source files listed in the [project structure](./architecture.md), especially [`src/lib/auth.ts`](../src/lib/auth.ts), [`src/lib/auth-client.ts`](../src/lib/auth-client.ts), [`src/app/api/[...all]/route.ts`](../src/app/api/[...all]/route.ts), [`src/trpc/init.ts`](../src/trpc/init.ts), and [`src/db/schema.ts`](../src/db/schema.ts).
+This guide describes the authentication implementation currently in Integra.AI. It is based on the source files listed in the [project structure](./architecture.md), especially [`src/lib/auth.ts`](../src/lib/auth.ts), [`src/lib/oauth-providers.ts`](../src/lib/oauth-providers.ts), [`src/lib/auth-client.ts`](../src/lib/auth-client.ts), [`src/app/api/[...all]/route.ts`](../src/app/api/[...all]/route.ts), [`src/trpc/init.ts`](../src/trpc/init.ts), and [`src/db/schema.ts`](../src/db/schema.ts).
 
 ## Architecture overview
 
@@ -31,11 +31,12 @@ The module exports one `auth` instance created with `betterAuth({ ... })`. It co
 
 - **Drizzle/PostgreSQL adapter:** `drizzleAdapter(db, { provider: "pg", schema: { ...schema } })` connects Better Auth to the shared database client from [`src/db/index.ts`](../src/db/index.ts) and the tables in [`src/db/schema.ts`](../src/db/schema.ts).
 - **Email/password:** `emailAndPassword.enabled` is `true`. The application can therefore create accounts and sign users in with an email and password.
-- **GitHub OAuth:** `socialProviders.github` reads `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
-- **Google OAuth:** `socialProviders.google` reads `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+- **Conditional OAuth (`socialProviders`):** `src/lib/auth.ts` calls `getOAuthProviderConfiguration(process.env)` from [`src/lib/oauth-providers.ts`](../src/lib/oauth-providers.ts). Google (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`) and GitHub (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`) values are trimmed and registered **conditionally**: a provider is added to `socialProviders` and `availableProviders` only when both non-empty values are present. When `availableProviders` is empty, `socialProviders` is omitted from `betterAuth({ ... })` entirely.
+- **Partial-credential warnings:** If only one of a provider's two variables is set, `getOAuthProviderConfiguration` disables that provider and adds a warning. On module load, `src/lib/auth.ts` logs each warning via `console.warn`:
+  `[auth] <provider> OAuth is partially configured. Set both <PROVIDER>_CLIENT_ID and <PROVIDER>_CLIENT_SECRET; the provider is disabled.`
 - **Sessions:** Better Auth persists sessions through the adapter. The repository does not set a custom session duration or additional session options in `auth.ts`; the database includes `expiresAt`, which Better Auth uses for expiration checks.
 
-The values are read from `process.env` on the server. The application-level authentication variables are:
+The values are read from `process.env` on the server. Leaving all OAuth variables unset enables clean email/password-only local development without any warnings. The application-level authentication variables are:
 
 | Variable | Use | Required for |
 | --- | --- | --- |
@@ -74,6 +75,8 @@ await authClient.signIn.social({
   callbackURL: "/",
 });
 ```
+
+The server pages [`src/app/(auth)/sign-in/page.tsx`](../src/app/%28auth%29/sign-in/page.tsx) and [`src/app/(auth)/sign-up/page.tsx`](../src/app/%28auth%29/sign-up/page.tsx) call `getOAuthProviderConfiguration(process.env)` and pass `availableProviders` to `SignInView` and `SignUpView`. The views render the “Or continue with” divider and the Google/GitHub buttons only for providers present in `availableProviders`, so no social sign-in buttons appear in email/password-only mode.
 
 The actual views provide success and error callbacks and navigate to `/` after a successful email flow. [`DashboardUserButton`](../src/modules/dashboard/ui/components/dashboard-user-button.tsx) calls `authClient.useSession()` to read the current client-side session. While the query is pending, or when no user is present, it renders no user menu. Its logout action calls `authClient.signOut()` and navigates to `/sign-in` after success.
 
@@ -219,6 +222,8 @@ npm run db:push
 
 With the application running through the repository's normal Next.js development workflow, open `/sign-up`, create a development account, and then use `/sign-in` with the same email and password. The views call Better Auth's email methods and redirect to `/` on success.
 
+Email/password-only local development works with all OAuth environment variables unset: no `[auth]` warnings are logged and the sign-in/sign-up UI hides the social login section automatically.
+
 ### 5. Optional GitHub OAuth
 
 Create a GitHub OAuth App for local development and register:
@@ -234,7 +239,7 @@ GITHUB_CLIENT_ID="YOUR_GITHUB_CLIENT_ID"
 GITHUB_CLIENT_SECRET="YOUR_GITHUB_CLIENT_SECRET"
 ```
 
-The GitHub button is optional; email/password does not depend on these variables.
+The GitHub button is optional; email/password does not depend on these variables. Both values must be set and non-empty after trimming; setting only one logs an `[auth]` warning when `src/lib/auth.ts` loads and keeps GitHub OAuth disabled.
 
 ### 6. Optional Google OAuth
 
@@ -251,7 +256,7 @@ GOOGLE_CLIENT_ID="YOUR_GOOGLE_CLIENT_ID"
 GOOGLE_CLIENT_SECRET="YOUR_GOOGLE_CLIENT_SECRET"
 ```
 
-The Google button is optional; email/password does not depend on these variables. If the local origin or port changes, update the provider callback URL and `BETTER_AUTH_URL` consistently.
+The Google button is optional; email/password does not depend on these variables. Both values must be set and non-empty after trimming; setting only one logs an `[auth]` warning when `src/lib/auth.ts` loads and keeps Google OAuth disabled. If the local origin or port changes, update the provider callback URL and `BETTER_AUTH_URL` consistently.
 
 ## Authentication flow diagram
 
@@ -290,6 +295,8 @@ Confirm that `.env.local` contains `DATABASE_URL`, `BETTER_AUTH_SECRET`, and `BE
 
 Check that the client ID and secret belong to the same provider application, that the callback URL exactly matches the local origin and port, and that the variables are not accidentally prefixed with `NEXT_PUBLIC_`.
 
+If a Google or GitHub button does not appear on `/sign-in` or `/sign-up`, check the server logs for `[auth] <provider> OAuth is partially configured...` and verify that both variables for that provider are set and non-empty.
+
 ### Database connection errors
 
 Verify the PostgreSQL URL, credentials, database availability, and `sslmode=require` where required by the provider. Ensure the Better Auth tables have been applied with the Drizzle database command.
@@ -305,7 +312,10 @@ Sign out and sign in again. Inspect the session record's `expiresAt` only in a s
 ## Source references
 
 - [`src/lib/auth.ts`](../src/lib/auth.ts)
+- [`src/lib/oauth-providers.ts`](../src/lib/oauth-providers.ts)
 - [`src/lib/auth-client.ts`](../src/lib/auth-client.ts)
+- [`src/app/(auth)/sign-in/page.tsx`](../src/app/%28auth%29/sign-in/page.tsx)
+- [`src/app/(auth)/sign-up/page.tsx`](../src/app/%28auth%29/sign-up/page.tsx)
 - [`src/app/api/[...all]/route.ts`](../src/app/api/[...all]/route.ts)
 - [`src/trpc/init.ts`](../src/trpc/init.ts)
 - [`src/db/schema.ts`](../src/db/schema.ts)

@@ -42,7 +42,7 @@ The repository's lint script is `next lint`; if it fails because of the installe
 
 In Vercel, open the project and go to **Settings → Environment Variables**. Add the variables below for the **Production** environment. Add Preview or Development values separately only if those deployments should use separate service resources.
 
-The names below match the root `env.example` exactly (16 entries). The value examples are deliberately placeholders; use the credentials issued by each provider.
+The names below match the root `env.example`. The value examples are deliberately placeholders; use the credentials issued by each provider.
 
 | Variable | Scope | Production configuration |
 |---|---|---|
@@ -60,8 +60,14 @@ The names below match the root `env.example` exactly (16 entries). The value exa
 | `NEXT_PUBLIC_STREAM_CHAT_API_KEY` | Public | Stream Chat API key. The `NEXT_PUBLIC_` prefix exposes it to browser code. |
 | `STREAM_CHAT_SECRET_KEY` | Server secret | Secret for the same Stream app; used for server-side Chat operations. |
 | `OPENAI_API_KEY` | Server secret | Production OpenAI API key used by the webhook and Inngest summarization function. |
+| `OPENAI_SUMMARY_MODEL` | Optional, server | Meeting summaries (default `gpt-4o`). |
+| `OPENAI_DECISION_MODEL` | Optional, server | Decision extraction (default `gpt-4o`). |
+| `OPENAI_CHAT_MODEL` | Optional, server | Ask AI in the chat webhook (default `gpt-4o`). |
+| `OPENAI_EXTRACTION_MODEL` | Optional, server | Follow-up task extraction (default `gpt-4o-mini`). |
 | `INNGEST_SIGNING_KEY` | Server secret | Signing key for the production Inngest environment. Configure it in Inngest Cloud and Vercel. |
 | `NEXT_PUBLIC_APP_URL` | Public | The deployed HTTPS origin, e.g. `https://integra.example.com`; used by the application for server-side tRPC URL configuration. |
+
+Each model override is independent. Unset, empty, or whitespace-only values use the defaults above.
 
 Only the three `NEXT_PUBLIC_*` variables are intended to be exposed to the browser. Never add a secret, token, database URL, OAuth client secret, or signing key under a `NEXT_PUBLIC_*` name.
 
@@ -112,6 +118,12 @@ npm run db:push
 Replace the sample URL with the real Neon connection string locally; never commit it. Review the schema changes Drizzle reports and confirm the database target before approving the push. Take an appropriate backup or snapshot and follow your team's migration/change process before modifying a database that contains production data.
 
 The application uses Drizzle's Neon HTTP driver in `src/db/index.ts`, and `drizzle.config.ts` reads `DATABASE_URL` for the CLI. Do not run `npm run db:push` against a development URL when preparing production, or against production merely to test a local change.
+
+### Prepare the authentication rate limiter
+
+Create the `rate_limit` table before deploying the application with database-backed rate limiting. For SQL-based deployments, apply [0010_auth_rate_limit.sql](../drizzle/0010_auth_rate_limit.sql) after the earlier migrations. If `db:push` already created the table, skip that SQL file. Confirm the table has a unique `key` column and a bigint `last_request` column before routing traffic to the new version.
+
+Better Auth 1.2.8 reads the first IP in `X-Forwarded-For`. Verify that the trusted ingress replaces client-supplied values and that requests cannot reach the app directly. Check [Vercel’s forwarded header behavior](https://vercel.com/docs/headers/request-headers#x-forwarded-for) if another proxy sits in front of Vercel. In staging, confirm that two different client networks appear as distinct client IPs and that the sixth rapid sign-in attempt from one IP returns HTTP 429 without limiting the other.
 
 ## 5. Configure Better Auth and OAuth callbacks
 

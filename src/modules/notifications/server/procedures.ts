@@ -1,24 +1,34 @@
-import { randomBytes } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 
 import { db } from "@/db";
-import { slackIntegrations, slackNotificationDeliveries } from "@/db/schema";
+import {
+  emailNotificationPreferences,
+  slackIntegrations,
+  slackNotificationDeliveries,
+} from "@/db/schema";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 import {
   SLACK_NOTIFICATION_EVENTS,
   type SlackNotificationEventType,
 } from "../types";
 import {
-  decryptSlackCredentials,
   encryptSlackCredentials,
   getSlackEncryptionSecret,
+  getSlackEncryptionSecrets,
   getSlackOAuthStateSecret,
-  signSlackOAuthState,
 } from "./slack-crypto";
+import {
+  computeUpdatedDestinationFields,
+  isPostgresUniqueViolation,
+  listSlackOAuthChannelsWithDeps,
+  revokeSlackDestinationWithDeps,
+  type SlackIntegrationRow,
+} from "./slack-destination-service";
 import { createDrizzleSlackDeliveryStore } from "./slack-dispatch";
 import { retrySlackDeliveryById } from "./slack-dispatch-core";
+import { getOAuthRedirectUri } from "./slack-oauth";
 import {
   buildSlackNotificationPreview,
   sanitizeErrorForLog,
@@ -26,12 +36,49 @@ import {
 import {
   maskSlackWebhookUrl,
   normalizeEnabledEvents,
-  validateSlackChannelId,
   validateSlackWebhookUrl,
 } from "./slack-validation";
 
+export const DEFAULT_EMAIL_NOTIFICATION_PREFERENCES = {
+  enabled: false,
+  meetingSummariesEnabled: true,
+  riskAlertsEnabled: true,
+  upcomingRemindersEnabled: true,
+  digestOnly: false,
+  unsubscribedAt: null as Date | null,
+};
+
+export const emailPreferencesUpdateSchema = z.object({
+  enabled: z.boolean(),
+  meetingSummariesEnabled: z.boolean(),
+  riskAlertsEnabled: z.boolean(),
+  upcomingRemindersEnabled: z.boolean(),
+  digestOnly: z.boolean(),
+});
+
+export async function getEmailNotificationPreferencesForUser(userId: string) {
+  const [row] = await db
+    .select()
+    .from(emailNotificationPreferences)
+    .where(eq(emailNotificationPreferences.userId, userId));
+
+  if (!row) {
+    return {
+      ...DEFAULT_EMAIL_NOTIFICATION_PREFERENCES,
+    };
+  }
+
+  return {
+    enabled: row.enabled,
+    meetingSummariesEnabled: row.meetingSummariesEnabled,
+    riskAlertsEnabled: row.riskAlertsEnabled,
+    upcomingRemindersEnabled: row.upcomingRemindersEnabled,
+    digestOnly: row.digestOnly,
+    unsubscribedAt: row.unsubscribedAt,
+  };
+}
+
 const eventTypeEnum = z.enum(SLACK_NOTIFICATION_EVENTS);
-const SLACK_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 
 function sanitizeDestinationRow(
   row: typeof slackIntegrations.$inferSelect
@@ -71,27 +118,53 @@ function sanitizeDeliveryRow(
   };
 }
 
-function getOAuthRedirectUri(): string | null {
-  const base = (
-    process.env.NEXT_PUBLIC_APP_URL ??
-    process.env.BETTER_AUTH_URL ??
-    ""
-  )
-    .trim()
-    .replace(/\/+$/, "");
-  if (!base) return null;
-  try {
-    const parsed = new URL(base);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      return null;
-    }
-    return `${parsed.origin}/api/integrations/slack/callback`;
-  } catch {
-    return null;
-  }
-}
-
 export const notificationsRouter = createTRPCRouter({
+  getEmailPreferences: protectedProcedure.query(async ({ ctx }) => {
+    return getEmailNotificationPreferencesForUser(ctx.auth.user.id);
+  }),
+
+  updateEmailPreferences: protectedProcedure
+    .input(emailPreferencesUpdateSchema)
+    .mutation(async ({ ctx, input }) => {
+      const now = new Date();
+      const [updated] = await db
+        .insert(emailNotificationPreferences)
+        .values({
+          userId: ctx.auth.user.id,
+          enabled: input.enabled,
+          meetingSummariesEnabled: input.meetingSummariesEnabled,
+          riskAlertsEnabled: input.riskAlertsEnabled,
+          upcomingRemindersEnabled: input.upcomingRemindersEnabled,
+          digestOnly: input.digestOnly,
+          unsubscribedAt: input.enabled ? null : now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: emailNotificationPreferences.userId,
+          set: {
+            enabled: input.enabled,
+            meetingSummariesEnabled: input.meetingSummariesEnabled,
+            riskAlertsEnabled: input.riskAlertsEnabled,
+            upcomingRemindersEnabled: input.upcomingRemindersEnabled,
+            digestOnly: input.digestOnly,
+            unsubscribedAt: input.enabled ? null : now,
+            updatedAt: now,
+          },
+        })
+        .returning({
+          enabled: emailNotificationPreferences.enabled,
+          meetingSummariesEnabled:
+            emailNotificationPreferences.meetingSummariesEnabled,
+          riskAlertsEnabled: emailNotificationPreferences.riskAlertsEnabled,
+          upcomingRemindersEnabled:
+            emailNotificationPreferences.upcomingRemindersEnabled,
+          digestOnly: emailNotificationPreferences.digestOnly,
+          unsubscribedAt: emailNotificationPreferences.unsubscribedAt,
+        });
+
+      return updated;
+    }),
+
   getOAuthStatus: protectedProcedure.query(() => {
     const clientId = process.env.SLACK_CLIENT_ID?.trim();
     const clientSecret = process.env.SLACK_CLIENT_SECRET?.trim();
@@ -101,7 +174,7 @@ export const notificationsRouter = createTRPCRouter({
     };
   }),
 
-  startOAuth: protectedProcedure.mutation(({ ctx }) => {
+  startOAuth: protectedProcedure.mutation(() => {
     const clientId = process.env.SLACK_CLIENT_ID?.trim();
     const clientSecret = process.env.SLACK_CLIENT_SECRET?.trim();
     const redirectUri = getOAuthRedirectUri();
@@ -114,9 +187,8 @@ export const notificationsRouter = createTRPCRouter({
       });
     }
 
-    let stateSecret: string;
     try {
-      stateSecret = getSlackOAuthStateSecret();
+      getSlackOAuthStateSecret();
     } catch (error) {
       throw new TRPCError({
         code: "INTERNAL_SERVER_ERROR",
@@ -124,27 +196,9 @@ export const notificationsRouter = createTRPCRouter({
       });
     }
 
-    const now = Date.now();
-    const state = signSlackOAuthState(
-      {
-        userId: ctx.auth.user.id,
-        nonce: randomBytes(16).toString("hex"),
-        issuedAt: now,
-        expiresAt: now + SLACK_OAUTH_STATE_TTL_MS,
-      },
-      stateSecret
-    );
-
-    const authorizeUrl = new URL("https://slack.com/oauth/v2/authorize");
-    authorizeUrl.searchParams.set("client_id", clientId);
-    authorizeUrl.searchParams.set(
-      "scope",
-      "chat:write,channels:read,groups:read"
-    );
-    authorizeUrl.searchParams.set("redirect_uri", redirectUri);
-    authorizeUrl.searchParams.set("state", state);
-
-    return { url: authorizeUrl.toString() };
+    // Route through GET /api/integrations/slack/start so the server sets the
+    // HttpOnly SameSite=Lax OAuth nonce cookie directly on the HTTP redirect.
+    return { url: "/api/integrations/slack/start" };
   }),
 
   listDestinations: protectedProcedure.query(async ({ ctx }) => {
@@ -175,20 +229,19 @@ export const notificationsRouter = createTRPCRouter({
         });
       }
 
-      let secret: string;
+      let encryptedCredentials: string;
       try {
-        secret = getSlackEncryptionSecret();
+        const secret = getSlackEncryptionSecret();
+        encryptedCredentials = encryptSlackCredentials(
+          { authMode: "webhook", webhookUrl: urlCheck.url },
+          secret
+        );
       } catch (error) {
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
           message: sanitizeErrorForLog(error),
         });
       }
-
-      const encryptedCredentials = encryptSlackCredentials(
-        { authMode: "webhook", webhookUrl: urlCheck.url },
-        secret
-      );
 
       const normalizedChannel = input.channelName.startsWith("#")
         ? input.channelName
@@ -245,51 +298,39 @@ export const notificationsRouter = createTRPCRouter({
         });
       }
 
-      if (input.channelId && !validateSlackChannelId(input.channelId)) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Invalid Slack channel ID.",
-        });
-      }
+      const nextFields = computeUpdatedDestinationFields(existing, input);
 
-      const nextChannelId =
-        input.channelId !== undefined ? input.channelId : existing.channelId;
-      const nextChannelName =
-        input.channelName !== undefined
-          ? input.channelName?.trim() || null
-          : existing.channelName;
-
-      const nextMaskedDestination =
-        existing.authMode === "oauth" && nextChannelName
-          ? `${nextChannelName.startsWith("#") ? nextChannelName : `#${nextChannelName}`} (${existing.teamName || "Slack"})`
-          : existing.maskedDestination;
-
-      const [updated] = await db
-        .update(slackIntegrations)
-        .set({
-          enabledEvents: normalizeEnabledEvents(input.enabledEvents),
-          channelId: nextChannelId,
-          channelName: nextChannelName,
-          maskedDestination: nextMaskedDestination,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(slackIntegrations.id, input.id),
-            eq(slackIntegrations.userId, ctx.auth.user.id),
-            eq(slackIntegrations.status, "active")
+      try {
+        const [updated] = await db
+          .update(slackIntegrations)
+          .set(nextFields)
+          .where(
+            and(
+              eq(slackIntegrations.id, input.id),
+              eq(slackIntegrations.userId, ctx.auth.user.id),
+              eq(slackIntegrations.status, "active")
+            )
           )
-        )
-        .returning();
+          .returning();
 
-      if (!updated) {
-        throw new TRPCError({
-          code: "CONFLICT",
-          message: "Slack destination is no longer active.",
-        });
+        if (!updated) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Slack destination is no longer active.",
+          });
+        }
+
+        return sanitizeDestinationRow(updated);
+      } catch (error) {
+        if (isPostgresUniqueViolation(error)) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "Another active Slack OAuth integration already targets this workspace channel.",
+          });
+        }
+        throw error;
       }
-
-      return sanitizeDestinationRow(updated);
     }),
 
   listOAuthChannels: protectedProcedure
@@ -306,107 +347,74 @@ export const notificationsRouter = createTRPCRouter({
           )
         );
 
-      if (!existing || existing.authMode !== "oauth") {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Active Slack OAuth integration not found.",
-        });
-      }
-
-      const credentials = decryptSlackCredentials(
-        existing.encryptedCredentials,
-        getSlackEncryptionSecret()
-      );
-      if (credentials.authMode !== "oauth") {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Integration does not use OAuth credentials.",
-        });
-      }
-
-      const response = await fetch(
-        "https://slack.com/api/conversations.list?types=public_channel,private_channel&exclude_archived=true&limit=200",
-        {
-          headers: {
-            Authorization: `Bearer ${credentials.botToken}`,
-          },
-        }
-      );
-
-      const data = (await response.json().catch(() => null)) as {
-        ok?: boolean;
-        error?: string;
-        channels?: Array<{ id?: string; name?: string; is_private?: boolean }>;
-      } | null;
-
-      if (!response.ok || !data?.ok || !Array.isArray(data.channels)) {
-        throw new TRPCError({
-          code: "BAD_GATEWAY",
-          message: sanitizeErrorForLog(
-            data?.error ?? "Unable to fetch Slack channels."
-          ),
-        });
-      }
-
-      return data.channels
-        .filter(
-          (ch): ch is { id: string; name: string; is_private?: boolean } =>
-            typeof ch.id === "string" &&
-            validateSlackChannelId(ch.id) &&
-            typeof ch.name === "string"
-        )
-        .map((ch) => ({
-          id: ch.id,
-          name: `#${ch.name}`,
-          isPrivate: Boolean(ch.is_private),
-        }));
+      return listSlackOAuthChannelsWithDeps({
+        integration: (existing as SlackIntegrationRow | undefined) ?? null,
+        getEncryptionSecrets: getSlackEncryptionSecrets,
+      });
     }),
 
   revokeDestination: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
-      const now = new Date();
-      const [revoked] = await db
-        .update(slackIntegrations)
-        .set({
-          status: "revoked",
-          revokedAt: now,
-          enabledEvents: [],
-          encryptedCredentials: "",
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(slackIntegrations.id, input.id),
-            eq(slackIntegrations.userId, ctx.auth.user.id),
-            eq(slackIntegrations.status, "active")
-          )
-        )
-        .returning();
+      const revoked = await revokeSlackDestinationWithDeps(
+        {
+          findActiveIntegration: async (id, userId) => {
+            const [row] = await db
+              .select()
+              .from(slackIntegrations)
+              .where(
+                and(
+                  eq(slackIntegrations.id, id),
+                  eq(slackIntegrations.userId, userId),
+                  eq(slackIntegrations.status, "active")
+                )
+              );
+            return (row as SlackIntegrationRow | undefined) ?? null;
+          },
+          markIntegrationRevoked: async (id, userId, now) => {
+            const [row] = await db
+              .update(slackIntegrations)
+              .set({
+                status: "revoked",
+                revokedAt: now,
+                enabledEvents: [],
+                encryptedCredentials: "",
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(slackIntegrations.id, id),
+                  eq(slackIntegrations.userId, userId),
+                  eq(slackIntegrations.status, "active")
+                )
+              )
+              .returning();
+            return (row as SlackIntegrationRow | undefined) ?? null;
+          },
+          markPendingDeliveriesSkipped: async (integrationId, userId, now) => {
+            await db
+              .update(slackNotificationDeliveries)
+              .set({
+                status: "skipped",
+                errorMessage: "Slack integration revoked before delivery.",
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(slackNotificationDeliveries.integrationId, integrationId),
+                  eq(slackNotificationDeliveries.userId, userId),
+                  eq(slackNotificationDeliveries.status, "pending")
+                )
+              );
+          },
+          getEncryptionSecrets: getSlackEncryptionSecrets,
+        },
+        { id: input.id, userId: ctx.auth.user.id }
+      );
 
-      if (!revoked) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Active Slack destination not found.",
-        });
-      }
-
-      await db
-        .update(slackNotificationDeliveries)
-        .set({
-          status: "skipped",
-          errorMessage: "Slack integration revoked before delivery.",
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(slackNotificationDeliveries.integrationId, revoked.id),
-            eq(slackNotificationDeliveries.userId, ctx.auth.user.id),
-            eq(slackNotificationDeliveries.status, "pending")
-          )
-        );
-
-      return sanitizeDestinationRow(revoked);
+      return sanitizeDestinationRow(
+        revoked as typeof slackIntegrations.$inferSelect
+      );
     }),
 
   listDeliveries: protectedProcedure
@@ -441,9 +449,9 @@ export const notificationsRouter = createTRPCRouter({
   retryDelivery: protectedProcedure
     .input(z.object({ deliveryId: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
-      let secret: string;
+      let secrets: string[];
       try {
-        secret = getSlackEncryptionSecret();
+        secrets = getSlackEncryptionSecrets();
       } catch (error) {
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
@@ -456,7 +464,7 @@ export const notificationsRouter = createTRPCRouter({
         store,
         deliveryId: input.deliveryId,
         userId: ctx.auth.user.id,
-        encryptionSecret: secret,
+        encryptionSecret: secrets,
       });
 
       if (result.outcome === "unauthorized") {
@@ -471,6 +479,13 @@ export const notificationsRouter = createTRPCRouter({
           code: "BAD_REQUEST",
           message:
             "This Slack integration has been revoked and cannot retry deliveries.",
+        });
+      }
+
+      if (result.outcome === "conflict") {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "A retry for this delivery is already in progress.",
         });
       }
 

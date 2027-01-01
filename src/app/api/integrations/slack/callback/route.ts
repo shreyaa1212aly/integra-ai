@@ -1,20 +1,38 @@
+import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 
 import { db } from "@/db";
-import { slackIntegrations } from "@/db/schema";
+import { slackIntegrations, slackOauthStates } from "@/db/schema";
 import { auth } from "@/lib/auth";
 import {
-  encryptSlackCredentials,
-  getSlackEncryptionSecret,
-  getSlackOAuthStateSecret,
-  verifySlackOAuthState,
-} from "@/modules/notifications/server/slack-crypto";
-import { validateSlackChannelId } from "@/modules/notifications/server/slack-validation";
+  buildSignInRedirectUrl,
+  createDefaultOAuthEnvDeps,
+  getConfiguredAppOrigin,
+  handleSlackOAuthCallbackWithDeps,
+  isSecureSlackCookie,
+  SLACK_OAUTH_COOKIE_NAME,
+  SLACK_OAUTH_COOKIE_PATH,
+} from "@/modules/notifications/server/slack-oauth";
 
-function settingsRedirect(req: NextRequest, status: string) {
-  const target = new URL("/settings", req.url);
-  target.searchParams.set("slack", status);
-  return NextResponse.redirect(target);
+function redirectResponse(target: string, clearCookie: boolean, secureCookie: boolean) {
+  const response = target.startsWith("/")
+    ? new NextResponse(null, {
+        status: 302,
+        headers: { Location: target },
+      })
+    : NextResponse.redirect(target);
+
+  if (clearCookie) {
+    response.cookies.set(SLACK_OAUTH_COOKIE_NAME, "", {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: secureCookie,
+      path: SLACK_OAUTH_COOKIE_PATH,
+      maxAge: 0,
+    });
+  }
+
+  return response;
 }
 
 export async function GET(req: NextRequest) {
@@ -22,96 +40,97 @@ export async function GET(req: NextRequest) {
     headers: req.headers,
   });
 
+  const envDeps = createDefaultOAuthEnvDeps();
+  const appOrigin = getConfiguredAppOrigin();
+  const secureCookie = isSecureSlackCookie(envDeps.getRedirectUri());
+
   if (!session) {
-    return NextResponse.redirect(new URL("/sign-in", req.url));
-  }
-
-  const oauthError = req.nextUrl.searchParams.get("error");
-  if (oauthError) {
-    return settingsRedirect(req, "cancelled");
-  }
-
-  const code = req.nextUrl.searchParams.get("code")?.trim();
-  const state = req.nextUrl.searchParams.get("state")?.trim();
-  if (!code || !state) {
-    return settingsRedirect(req, "invalid_request");
-  }
-
-  let stateCheck;
-  try {
-    stateCheck = verifySlackOAuthState(state, getSlackOAuthStateSecret());
-  } catch {
-    return settingsRedirect(req, "server_error");
-  }
-
-  if (!stateCheck.ok || stateCheck.payload.userId !== session.user.id) {
-    return settingsRedirect(req, "invalid_state");
-  }
-
-  const clientId = process.env.SLACK_CLIENT_ID?.trim();
-  const clientSecret = process.env.SLACK_CLIENT_SECRET?.trim();
-  if (!clientId || !clientSecret) {
-    return settingsRedirect(req, "not_configured");
-  }
-
-  const redirectUri = `${new URL(req.url).origin}/api/integrations/slack/callback`;
-
-  try {
-    const tokenResponse = await fetch("https://slack.com/api/oauth.v2.access", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: new URLSearchParams({
-        client_id: clientId,
-        client_secret: clientSecret,
-        code,
-        redirect_uri: redirectUri,
-      }),
-    });
-
-    const data = (await tokenResponse.json().catch(() => null)) as {
-      ok?: boolean;
-      access_token?: string;
-      team?: { id?: string; name?: string };
-      incoming_webhook?: { channel_id?: string; channel?: string };
-    } | null;
-
-    if (!tokenResponse.ok || !data?.ok || !data.access_token) {
-      return settingsRedirect(req, "oauth_failed");
-    }
-
-    const channelId =
-      data.incoming_webhook?.channel_id &&
-      validateSlackChannelId(data.incoming_webhook.channel_id)
-        ? data.incoming_webhook.channel_id
-        : null;
-    const channelName = data.incoming_webhook?.channel?.trim() || null;
-    const teamName = data.team?.name?.trim() || "Slack Workspace";
-    const maskedDestination = channelName
-      ? `${channelName.startsWith("#") ? channelName : `#${channelName}`} (${teamName})`
-      : `${teamName} (select channel)`;
-
-    const encryptedCredentials = encryptSlackCredentials(
-      { authMode: "oauth", botToken: data.access_token },
-      getSlackEncryptionSecret()
+    return redirectResponse(
+      buildSignInRedirectUrl(appOrigin),
+      false,
+      secureCookie
     );
-
-    await db.insert(slackIntegrations).values({
-      userId: session.user.id,
-      authMode: "oauth",
-      status: "active",
-      teamId: data.team?.id ?? null,
-      teamName,
-      channelId,
-      channelName,
-      maskedDestination,
-      encryptedCredentials,
-      enabledEvents: [],
-    });
-
-    return settingsRedirect(req, "connected");
-  } catch {
-    return settingsRedirect(req, "oauth_failed");
   }
+
+  const result = await handleSlackOAuthCallbackWithDeps(
+    {
+      ...envDeps,
+      consumeState: async ({ nonce, userId, now }) => {
+        const consumed = await db
+          .update(slackOauthStates)
+          .set({ usedAt: now })
+          .where(
+            and(
+              eq(slackOauthStates.nonce, nonce),
+              eq(slackOauthStates.userId, userId),
+              isNull(slackOauthStates.usedAt),
+              gt(slackOauthStates.expiresAt, now)
+            )
+          )
+          .returning({ id: slackOauthStates.id });
+
+        return consumed.length === 1;
+      },
+      upsertOAuthIntegration: async (input) => {
+        if (input.teamId && input.channelId) {
+          await db
+            .insert(slackIntegrations)
+            .values({
+              userId: input.userId,
+              authMode: "oauth",
+              status: "active",
+              teamId: input.teamId,
+              teamName: input.teamName,
+              channelId: input.channelId,
+              channelName: input.channelName,
+              maskedDestination: input.maskedDestination,
+              encryptedCredentials: input.encryptedCredentials,
+              enabledEvents: [],
+            })
+            .onConflictDoUpdate({
+              target: [
+                slackIntegrations.userId,
+                slackIntegrations.teamId,
+                slackIntegrations.channelId,
+              ],
+              targetWhere: sql`${slackIntegrations.authMode} = 'oauth' AND ${slackIntegrations.status} = 'active' AND ${slackIntegrations.teamId} IS NOT NULL AND ${slackIntegrations.channelId} IS NOT NULL`,
+              set: {
+                teamName: input.teamName,
+                channelName: input.channelName,
+                maskedDestination: input.maskedDestination,
+                encryptedCredentials: input.encryptedCredentials,
+                updatedAt: new Date(),
+              },
+            });
+          return;
+        }
+
+        await db.insert(slackIntegrations).values({
+          userId: input.userId,
+          authMode: "oauth",
+          status: "active",
+          teamId: input.teamId,
+          teamName: input.teamName,
+          channelId: input.channelId,
+          channelName: input.channelName,
+          maskedDestination: input.maskedDestination,
+          encryptedCredentials: input.encryptedCredentials,
+          enabledEvents: [],
+        });
+      },
+    },
+    {
+      userId: session.user.id,
+      oauthError: req.nextUrl.searchParams.get("error"),
+      code: req.nextUrl.searchParams.get("code"),
+      state: req.nextUrl.searchParams.get("state"),
+      cookieNonce: req.cookies.get(SLACK_OAUTH_COOKIE_NAME)?.value,
+    }
+  );
+
+  return redirectResponse(
+    result.redirectTo,
+    result.clearCookie,
+    secureCookie
+  );
 }

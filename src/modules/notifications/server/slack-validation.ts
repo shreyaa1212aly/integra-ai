@@ -108,6 +108,26 @@ export function validateSlackChannelId(channelId: string): boolean {
 }
 
 /**
+ * Formats the non-secret destination label for a Slack OAuth integration.
+ * When `channelName` is cleared to `null`, resets to `<team> (select channel)`
+ * so no stale channel label remains.
+ */
+export function formatOAuthMaskedDestination(
+  channelName: string | null | undefined,
+  teamName: string | null | undefined
+): string {
+  const safeTeam = teamName?.trim() || "Slack Workspace";
+  const trimmedChannel = channelName?.trim();
+  if (!trimmedChannel) {
+    return `${safeTeam} (select channel)`;
+  }
+  const normalizedChannel = trimmedChannel.startsWith("#")
+    ? trimmedChannel
+    : `#${trimmedChannel}`;
+  return `${normalizedChannel} (${safeTeam})`;
+}
+
+/**
  * Deduplicates and orders selected notification event types canonically.
  */
 export function normalizeEnabledEvents(

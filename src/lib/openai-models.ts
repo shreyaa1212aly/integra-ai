@@ -1,0 +1,6 @@
+export const openaiModels = {
+  summary: process.env.OPENAI_SUMMARY_MODEL?.trim() || "gpt-4o",
+  decision: process.env.OPENAI_DECISION_MODEL?.trim() || "gpt-4o",
+  chat: process.env.OPENAI_CHAT_MODEL?.trim() || "gpt-4o",
+  extraction: process.env.OPENAI_EXTRACTION_MODEL?.trim() || "gpt-4o-mini",
+} as const;

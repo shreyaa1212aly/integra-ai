@@ -124,7 +124,7 @@ export const CallLobby = ({ onJoin }: Props) => {
   const [deviceError, setDeviceError] = useState("");
 
   const selectDevice = async (
-    action: () => Promise<unknown>,
+    action: () => unknown,
     deviceName: string,
   ) => {
     setDeviceError("");

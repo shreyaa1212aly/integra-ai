@@ -26,6 +26,7 @@ import { AgentIdFilter } from "./agent-id-filter";
 import { NewMeetingDialog } from "./new-meeting-dialog";
 import { MeetingsSearchFilter } from "./meetings-search-filter";
 import { useMeetingsFilters } from "../../hooks/use-meetings-filter";
+import { MeetingStatus } from "../../types";
 
 export const MeetingsListHeader = () => {
   const [filters, setFilters] = useMeetingsFilters();
@@ -52,7 +53,7 @@ export const MeetingsListHeader = () => {
   };
 
   const onClearFilters = () => {
-    setFilters(getResetMeetingsFilters());
+    setFilters(getResetMeetingsFilters<MeetingStatus>());
   };
 
   const dateLabel =

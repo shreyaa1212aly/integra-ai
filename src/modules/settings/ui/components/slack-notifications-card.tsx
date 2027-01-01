@@ -1,14 +1,18 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { usePathname, useRouter } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertCircleIcon,
   BellIcon,
+  CheckCircle2Icon,
   ExternalLinkIcon,
   Loader2Icon,
   RefreshCwIcon,
   ShieldOffIcon,
   SlackIcon,
+  XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -40,34 +44,20 @@ import {
 import { useTRPC } from "@/trpc/client";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "@/trpc/routers/_app";
+import {
+  addRetryingDeliveryId,
+  buildCleanedSlackCallbackUrl,
+  formatDestinationSubtitle,
+  getOAuthBannerMessage,
+  isDeliveryRetrying,
+  type OAuthBannerMessage,
+  removeRetryingDeliveryId,
+} from "./slack-notifications-utils";
 
 type Destination =
   inferRouterOutputs<AppRouter>["notifications"]["listDestinations"][number];
 type Delivery =
   inferRouterOutputs<AppRouter>["notifications"]["listDeliveries"][number];
-
-const OAUTH_BANNER_MESSAGES: Record<string, { type: "success" | "error"; text: string }> = {
-  connected: {
-    type: "success",
-    text: "Slack workspace connected. Select a channel and choose which events to send.",
-  },
-  cancelled: {
-    type: "error",
-    text: "Slack authorization was cancelled.",
-  },
-  invalid_state: {
-    type: "error",
-    text: "Slack authorization state could not be verified. Please try again.",
-  },
-  oauth_failed: {
-    type: "error",
-    text: "Slack authorization failed. Please retry or use an Incoming Webhook URL.",
-  },
-  not_configured: {
-    type: "error",
-    text: "Slack OAuth credentials are not configured on this server.",
-  },
-};
 
 function DestinationCard({
   destination,
@@ -87,6 +77,16 @@ function DestinationCard({
     destination.channelName ?? ""
   );
   const [loadChannels, setLoadChannels] = useState(false);
+
+  useEffect(() => {
+    setSelectedEvents(destination.enabledEvents);
+    setChannelId(destination.channelId ?? "");
+    setChannelName(destination.channelName ?? "");
+  }, [
+    destination.channelId,
+    destination.channelName,
+    destination.enabledEvents,
+  ]);
 
   const channelsQuery = useQuery({
     ...trpc.notifications.listOAuthChannels.queryOptions({
@@ -144,8 +144,7 @@ function DestinationCard({
             </Badge>
           </div>
           <p className="text-xs text-muted-foreground break-all">
-            {destination.channelName ? `${destination.channelName} · ` : ""}
-            {destination.maskedDestination}
+            {formatDestinationSubtitle(destination)}
           </p>
         </div>
 
@@ -171,35 +170,78 @@ function DestinationCard({
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <Label>Destination Channel</Label>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => setLoadChannels(true)}
-            >
-              Load channels
-            </Button>
+            <div className="flex items-center gap-1">
+              {(channelId || channelName) && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setChannelId("");
+                    setChannelName("");
+                  }}
+                >
+                  Clear
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={channelsQuery.isFetching}
+                onClick={() => {
+                  if (loadChannels) {
+                    void channelsQuery.refetch();
+                  } else {
+                    setLoadChannels(true);
+                  }
+                }}
+              >
+                {channelsQuery.isFetching && (
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                )}
+                {channelsQuery.isFetching
+                  ? "Loading channels..."
+                  : loadChannels
+                    ? "Refresh channels"
+                    : "Load channels"}
+              </Button>
+            </div>
           </div>
-          {channelsQuery.data ? (
-            <Select
-              value={channelId}
-              onValueChange={(value) => {
-                setChannelId(value);
-                const found = channelsQuery.data.find((ch) => ch.id === value);
-                if (found) setChannelName(found.name);
-              }}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="Select a Slack channel" />
-              </SelectTrigger>
-              <SelectContent>
-                {channelsQuery.data.map((ch) => (
-                  <SelectItem key={ch.id} value={ch.id}>
-                    {ch.name} {ch.isPrivate ? "(private)" : ""}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+          {channelsQuery.isError ? (
+            <p className="text-xs text-destructive" role="alert">
+              {channelsQuery.error?.message ||
+                "Unable to load Slack channels. Please try again."}
+            </p>
+          ) : channelsQuery.data ? (
+            channelsQuery.data.length > 0 ? (
+              <Select
+                value={channelId}
+                onValueChange={(value) => {
+                  setChannelId(value);
+                  const found = channelsQuery.data.find(
+                    (ch) => ch.id === value
+                  );
+                  if (found) setChannelName(found.name);
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Select a Slack channel" />
+                </SelectTrigger>
+                <SelectContent>
+                  {channelsQuery.data.map((ch) => (
+                    <SelectItem key={ch.id} value={ch.id}>
+                      {ch.name} {ch.isPrivate ? "(private)" : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                No accessible channels found. Invite the Slack app to a channel
+                or refresh.
+              </p>
+            )
           ) : (
             <p className="text-xs text-muted-foreground">
               Current channel: {channelName || "Not selected yet"}
@@ -272,6 +314,8 @@ function deliveryStatusBadge(status: Delivery["status"]) {
   switch (status) {
     case "sent":
       return <Badge variant="secondary">Sent</Badge>;
+    case "processing":
+      return <Badge variant="outline">Retrying</Badge>;
     case "failed":
       return <Badge variant="destructive">Failed</Badge>;
     case "skipped":
@@ -288,19 +332,41 @@ export const SlackNotificationsCard = ({
 }) => {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
+  const router = useRouter();
+  const pathname = usePathname();
+  const handledStatusRef = useRef<string | null>(null);
 
   const [webhookUrl, setWebhookUrl] = useState("");
   const [channelName, setChannelName] = useState("#meetings");
   const [teamName, setTeamName] = useState("");
   const [newEvents, setNewEvents] = useState<SlackNotificationEventType[]>([]);
+  const [retryingIds, setRetryingIds] = useState<Set<string>>(() => new Set());
+  const [oauthBanner, setOauthBanner] = useState<OAuthBannerMessage | null>(
+    () => getOAuthBannerMessage(initialSlackStatus)
+  );
 
   useEffect(() => {
-    if (!initialSlackStatus) return;
-    const msg = OAUTH_BANNER_MESSAGES[initialSlackStatus];
-    if (!msg) return;
-    if (msg.type === "success") toast.success(msg.text);
-    else toast.error(msg.text);
-  }, [initialSlackStatus]);
+    const search =
+      typeof window !== "undefined" ? window.location.search : "";
+    const statusFromQuery = search
+      ? new URLSearchParams(search).get("slack") ?? undefined
+      : undefined;
+    const status = initialSlackStatus ?? statusFromQuery;
+    if (!status || handledStatusRef.current === status) return;
+    handledStatusRef.current = status;
+
+    const msg = getOAuthBannerMessage(status);
+    if (msg) {
+      setOauthBanner(msg);
+      if (msg.type === "success") toast.success(msg.text);
+      else toast.error(msg.text);
+    }
+
+    const cleanedUrl = buildCleanedSlackCallbackUrl(pathname, search);
+    if (cleanedUrl) {
+      router.replace(cleanedUrl, { scroll: false });
+    }
+  }, [initialSlackStatus, pathname, router]);
 
   const destinationsQuery = useQuery(
     trpc.notifications.listDestinations.queryOptions()
@@ -336,17 +402,11 @@ export const SlackNotificationsCard = ({
     })
   );
 
-  const startOAuthMutation = useMutation(
-    trpc.notifications.startOAuth.mutationOptions({
-      onSuccess: ({ url }) => {
-        window.location.assign(url);
-      },
-      onError: (err) => toast.error(err.message),
-    })
-  );
-
   const retryMutation = useMutation(
     trpc.notifications.retryDelivery.mutationOptions({
+      onMutate: ({ deliveryId }) => {
+        setRetryingIds((prev) => addRetryingDeliveryId(prev, deliveryId));
+      },
       onSuccess: () => {
         toast.success("Slack notification retried and sent.");
         refreshAll();
@@ -354,6 +414,11 @@ export const SlackNotificationsCard = ({
       onError: (err) => {
         toast.error(err.message);
         refreshAll();
+      },
+      onSettled: (_data, _error, variables) => {
+        setRetryingIds((prev) =>
+          removeRetryingDeliveryId(prev, variables.deliveryId)
+        );
       },
     })
   );
@@ -386,7 +451,36 @@ export const SlackNotificationsCard = ({
           follow-up task notifications. Transcripts are never sent to Slack.
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
+        {oauthBanner && (
+          <div
+            role={oauthBanner.type === "error" ? "alert" : "status"}
+            className={`flex items-start justify-between gap-3 rounded-lg border p-3 text-sm ${
+              oauthBanner.type === "error"
+                ? "border-destructive/50 bg-destructive/10 text-destructive"
+                : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              {oauthBanner.type === "error" ? (
+                <AlertCircleIcon className="size-4 mt-0.5 shrink-0" />
+              ) : (
+                <CheckCircle2Icon className="size-4 mt-0.5 shrink-0" />
+              )}
+              <span>{oauthBanner.text}</span>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label="Dismiss Slack status banner"
+              className="h-6 px-1.5"
+              onClick={() => setOauthBanner(null)}
+            >
+              <XIcon className="size-3.5" />
+            </Button>
+          </div>
+        )}
         <Tabs defaultValue="destinations" className="space-y-4">
           <TabsList>
             <TabsTrigger value="destinations">Destinations</TabsTrigger>
@@ -414,14 +508,11 @@ export const SlackNotificationsCard = ({
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={startOAuthMutation.isPending}
-                    onClick={() => startOAuthMutation.mutate()}
+                    onClick={() =>
+                      window.location.assign("/api/integrations/slack/start")
+                    }
                   >
-                    {startOAuthMutation.isPending ? (
-                      <Loader2Icon className="size-4 animate-spin" />
-                    ) : (
-                      <SlackIcon className="size-4" />
-                    )}
+                    <SlackIcon className="size-4" />
                     Connect with Slack OAuth
                     <ExternalLinkIcon className="size-3" />
                   </Button>
@@ -588,6 +679,10 @@ export const SlackNotificationsCard = ({
                 const canRetry =
                   delivery.status === "failed" &&
                   activeDestinationIds.has(delivery.integrationId);
+                const isRowRetrying = isDeliveryRetrying(
+                  retryingIds,
+                  delivery.id
+                );
                 return (
                   <div
                     key={delivery.id}
@@ -621,17 +716,18 @@ export const SlackNotificationsCard = ({
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={retryMutation.isPending}
+                        disabled={isRowRetrying}
+                        aria-busy={isRowRetrying}
                         onClick={() =>
                           retryMutation.mutate({ deliveryId: delivery.id })
                         }
                       >
-                        {retryMutation.isPending ? (
+                        {isRowRetrying ? (
                           <Loader2Icon className="size-4 animate-spin" />
                         ) : (
                           <RefreshCwIcon className="size-4" />
                         )}
-                        Retry
+                        {isRowRetrying ? "Retrying..." : "Retry"}
                       </Button>
                     )}
                   </div>

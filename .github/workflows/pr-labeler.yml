@@ -10,6 +10,10 @@ permissions:
   issues: write
   contents: read
 
+concurrency:
+  group: pr-labeler-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   label:
     runs-on: ubuntu-latest
@@ -20,6 +24,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
@@ -71,12 +76,39 @@ jobs:
 
           ISSUE_DATA=$(gh_retry api "repos/$REPO/issues/$ISSUE")
 
-          # Read the labels attached to the linked issue. If the PR already has a
-          # level label, skip the issue's level labels so levels never stack.
-          LABELS=$(echo "$ISSUE_DATA" | jq -r --argjson has_level "$HAS_LEVEL" '
-            [.labels[].name
-              | select(($has_level | not) or (test("^level [123]$") | not))
-            ] | join(",")')
+          # The issues endpoint also returns pull requests. Only trust real issues.
+          if jq -e 'has("pull_request")' <<<"$ISSUE_DATA" >/dev/null; then
+            echo "#$ISSUE is a pull request. Skipping label copy."
+            exit 0
+          fi
+
+          # Copy only area labels, never issue status or other metadata.
+          LABELS=$(jq -r '
+            ["frontend", "backend", "ai", "database", "documentation", "ci/cd",
+             "accessibility", "auth", "inngest", "stream-sdk", "testing", "ui/ux"] as $areas
+            | [.labels[].name | select(. as $name | $areas | index($name))]
+            | join(",")
+          ' <<<"$ISSUE_DATA")
+
+          if [[ "$HAS_LEVEL" == false ]]; then
+            # A missing or ambiguous level also needs a mentor's decision.
+            LEVEL=$(jq -r --arg author "$PR_AUTHOR" '
+              [.labels[].name | select(test("^level [123]$"))] as $levels
+              | if ($levels | length) == 1 and any(.assignees[]?; .login == $author)
+                then $levels[0] else empty end
+            ' <<<"$ISSUE_DATA")
+            if [[ -n "$LEVEL" ]]; then
+              LABELS="${LABELS:+$LABELS,}$LEVEL"
+            else
+              # Edits and pushes re-run this workflow. Ask only once per PR.
+              REQUESTS=$(gh_retry api "repos/$REPO/issues/$PR/comments" --paginate \
+                --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- pr-labeler:needs-level -->"))) | .id')
+              if [[ -z "$REQUESTS" ]]; then
+                gh_retry pr comment "$PR" --repo "$REPO" \
+                  --body "<!-- pr-labeler:needs-level --> Please ask a mentor to set the level for this PR."
+              fi
+            fi
+          fi
 
           if [[ -n "$LABELS" ]]; then
             gh_retry pr edit "$PR" --repo "$REPO" \
@@ -84,7 +116,7 @@ jobs:
 
             echo "Applied issue labels: $LABELS"
           else
-            echo "No labels found on linked issue #$ISSUE."
+            echo "No eligible labels on linked issue #$ISSUE."
           fi
 
           echo "PR labeling completed."

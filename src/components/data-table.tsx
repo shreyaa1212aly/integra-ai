@@ -4,6 +4,9 @@ import {
   ColumnDef,
   flexRender,
   getCoreRowModel,
+  type OnChangeFn,
+  type Row,
+  type RowSelectionState,
   useReactTable,
 } from "@tanstack/react-table";
 
@@ -21,6 +24,9 @@ interface DataTableProps<TData, TValue> {
   data: TData[];
   onRowClick?: (row: TData) => void;
   emptyMessage?: string | null;
+  rowSelection?: RowSelectionState;
+  onRowSelectionChange?: OnChangeFn<RowSelectionState>;
+  getRowId?: (originalRow: TData, index: number, parent?: Row<TData>) => string;
 }
 
 export function DataTable<TData, TValue>({
@@ -28,11 +34,25 @@ export function DataTable<TData, TValue>({
   data,
   onRowClick,
   emptyMessage = "No results.",
+  rowSelection,
+  onRowSelectionChange,
+  getRowId,
 }: DataTableProps<TData, TValue>) {
+  const enableSelection =
+    rowSelection !== undefined && onRowSelectionChange !== undefined;
+
   const table = useReactTable({
     data,
     columns,
     getCoreRowModel: getCoreRowModel(),
+    ...(getRowId ? { getRowId } : {}),
+    ...(enableSelection
+      ? {
+          enableRowSelection: true,
+          state: { rowSelection },
+          onRowSelectionChange,
+        }
+      : {}),
   });
 
   return (

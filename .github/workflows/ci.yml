@@ -19,11 +19,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
-          node-version: 20
+          node-version: "22.22.0"
           cache: npm
 
       - name: Test issue automation
@@ -35,11 +35,53 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
-      - name: Task model regression tests
-        run: node --import tsx --test src/modules/meetings/server/__tests__/task-logic.test.ts
+      - name: TypeScript unit tests
+        run: npm test
 
       - name: Lint
         run: npm run lint
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+  test:
+    name: Tests (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Run full unit test suite and automation tests
+        run: |
+          node --test .github/scripts/*.test.js
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+            const files = [];
+            function walk(dir) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name.endsWith(".test.ts")) files.push(full);
+              }
+            }
+            walk("src");
+            files.sort();
+            execFileSync(process.execPath, ["--import", "tsx", "--test", ...files], { stdio: "inherit" });
+          '
 
   build:
     name: Build (type check)
@@ -66,27 +108,16 @@ jobs:
       NEXT_PUBLIC_APP_URL: "http://localhost:3000"
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
-          node-version: 20
+          node-version: "22.22.0"
           cache: npm
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
-      # `next build` also type-checks. It already fails on main today because of
-      # existing type errors, so it only warns for now instead of blocking PRs.
-      # Remove `continue-on-error` once main builds cleanly.
       - name: Build
         id: build
-        continue-on-error: true
         run: npm run build
-
-      - name: Report build result
-        if: steps.build.outcome == 'failure'
-        run: |
-          echo "::warning title=Build failing::npm run build failed. This is not blocking yet, but please check the Build step output."
-          echo "### Build failed (non-blocking for now)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Open the Build step above to see the error." >> "$GITHUB_STEP_SUMMARY"

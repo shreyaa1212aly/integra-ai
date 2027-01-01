@@ -11,8 +11,16 @@ import { isReversedDateRange, REVERSED_DATE_RANGE_MESSAGE } from "@/lib/filters"
 import { MeetingStatus } from "./types";
 import { hasValidIsoCalendarDate } from "./utils/meeting-schedule";
 
+export const MEETING_NAME_MAX_LENGTH = 200;
+
 export const meetingsInsertSchema = z.object({
-  name: z.string().trim().min(1, { message: "Name is required" }),
+  name: z
+    .string()
+    .trim()
+    .min(1, { message: "Name is required" })
+    .max(MEETING_NAME_MAX_LENGTH, {
+      message: `Name must be ${MEETING_NAME_MAX_LENGTH.toLocaleString("en-US")} characters or fewer`,
+    }),
   agentId: z.string().min(1, { message: "Agent is required" }),
   agenda: z
     .string()
@@ -28,6 +36,8 @@ export const meetingsInsertSchema = z.object({
     })
     .nullable()
     .optional(),
+  recurrence: z.enum(["daily", "weekly", "biweekly", "monthly"]).nullable().optional(),
+  recurrenceEndsAt: z.string().datetime({ offset: true }).nullable().optional(),
 });
 
 export const meetingsUpdateSchema = meetingsInsertSchema.extend({
@@ -36,9 +46,10 @@ export const meetingsUpdateSchema = meetingsInsertSchema.extend({
 
 export const meetingsGetManySchema = z
   .object({
-    page: z.number().default(DEFAULT_PAGE),
+    page: z.number().int().min(1).default(DEFAULT_PAGE),
     pageSize: z
       .number()
+      .int()
       .min(MIN_PAGE_SIZE)
       .max(MAX_PAGE_SIZE)
       .default(DEFAULT_PAGE_SIZE),
@@ -60,3 +71,29 @@ export const meetingsGetManySchema = z
     message: REVERSED_DATE_RANGE_MESSAGE,
     path: ["from"],
   });
+
+export const MAX_BULK_MEETING_IDS = 25;
+
+export const bulkCancelMeetingsSchema = z.object({
+  ids: z
+    .array(z.string().trim().min(1, { message: "Meeting ID cannot be empty" }))
+    .min(1, { message: "Select at least one meeting" })
+    .max(MAX_BULK_MEETING_IDS, {
+      message: `Select at most ${MAX_BULK_MEETING_IDS} meetings per batch`,
+    }),
+});
+
+export const bulkDeleteMeetingsSchema = z.object({
+  ids: z
+    .array(z.string().trim().min(1, { message: "Meeting ID cannot be empty" }))
+    .min(1, { message: "Select at least one meeting" })
+    .max(MAX_BULK_MEETING_IDS, {
+      message: `Select at most ${MAX_BULK_MEETING_IDS} meetings per batch`,
+    }),
+  confirmPermanentDelete: z.literal(true, {
+    errorMap: () => ({
+      message: "Permanent meeting deletion requires explicit confirmation.",
+    }),
+  }),
+  reason: z.string().trim().max(500).optional(),
+});

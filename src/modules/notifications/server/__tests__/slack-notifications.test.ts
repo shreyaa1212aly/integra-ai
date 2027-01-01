@@ -76,6 +76,15 @@ function createMemoryStore(initialDestinations: SlackDestinationRecord[]): {
       });
       return { claimed: true, deliveryId: id };
     },
+    async claimDeliveryForRetry({ deliveryId, userId, now }) {
+      const row = deliveries.get(deliveryId);
+      if (!row || row.userId !== userId || row.status !== "failed") {
+        return null;
+      }
+      row.status = "processing";
+      row.lastAttemptAt = now;
+      return { ...row };
+    },
     async getDeliveryById(deliveryId, userId) {
       const row = deliveries.get(deliveryId);
       if (!row || row.userId !== userId) return null;
@@ -672,7 +681,6 @@ describe("Slack event dispatch, opt-in, dedupe, retry, revocation, and isolation
         eventType: "meeting.completed",
         userId: "user_1",
         meetingId: "mtg_iso",
-        meetingName: "Isolated Meeting",
       },
       (meta) => errors.push(meta)
     );

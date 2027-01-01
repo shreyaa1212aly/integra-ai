@@ -2,9 +2,14 @@ import { createHash } from "node:crypto";
 
 import type {
   SlackDispatchEventInput,
+  SlackFollowUpTaskSummary,
+  SlackInngestEventData,
   SlackNotificationEventType,
 } from "../types";
-import { decryptSlackCredentials, type SlackStoredCredentials } from "./slack-crypto";
+import {
+  decryptSlackCredentialsWithKeys,
+  type SlackStoredCredentials,
+} from "./slack-crypto";
 import {
   buildSlackNotificationPayload,
   sanitizeErrorForLog,
@@ -17,7 +22,12 @@ import {
 
 export type SlackAuthMode = "webhook" | "oauth";
 export type SlackIntegrationStatus = "active" | "revoked";
-export type SlackDeliveryStatus = "pending" | "sent" | "failed" | "skipped";
+export type SlackDeliveryStatus =
+  | "pending"
+  | "processing"
+  | "sent"
+  | "failed"
+  | "skipped";
 
 export interface SlackDestinationRecord {
   id: string;
@@ -59,6 +69,11 @@ export interface SlackDeliveryStore {
     eventContext: Record<string, unknown>;
     payloadPreview: Record<string, unknown>;
   }): Promise<{ claimed: true; deliveryId: string } | { claimed: false }>;
+  claimDeliveryForRetry(input: {
+    deliveryId: string;
+    userId: string;
+    now: Date;
+  }): Promise<SlackDeliveryRecord | null>;
   getDeliveryById(
     deliveryId: string,
     userId: string
@@ -139,7 +154,8 @@ export interface SendSlackResult {
 
 /**
  * Sends a pre-built, redacted payload to a Slack destination using either an
- * incoming webhook URL or an OAuth bot token.
+ * incoming webhook URL or an OAuth bot token. Enforces `redirect: "error"`
+ * and bounded request timeouts.
  */
 export async function sendSlackMessage(options: {
   destination: SlackDestinationRecord;
@@ -191,6 +207,7 @@ export async function sendSlackMessage(options: {
           text: payload.text,
           blocks: payload.blocks,
         }),
+        redirect: "error",
         signal: controller.signal,
       });
 
@@ -242,6 +259,7 @@ export async function sendSlackMessage(options: {
         text: payload.text,
         blocks: payload.blocks,
       }),
+      redirect: "error",
       signal: controller.signal,
     });
 
@@ -289,6 +307,7 @@ export interface DispatchOutcome {
     | "sent"
     | "failed"
     | "duplicate"
+    | "conflict"
     | "revoked"
     | "not_subscribed"
     | "unauthorized";
@@ -307,7 +326,7 @@ export async function dispatchSlackToDestination(options: {
   store: SlackDeliveryStore;
   destination: SlackDestinationRecord;
   event: SlackDispatchEventInput;
-  encryptionSecret: string;
+  encryptionSecret: string | readonly string[];
   fetchFn?: FetchLike;
   appUrl?: string | null;
   now?: Date;
@@ -370,13 +389,20 @@ export async function dispatchSlackToDestination(options: {
           now,
         });
       }
+      if (existing && existing.status === "processing") {
+        return {
+          outcome: "conflict",
+          retryable: false,
+          deliveryId: existing.id,
+        };
+      }
     }
     return { outcome: "duplicate", retryable: false };
   }
 
   let credentials: SlackStoredCredentials;
   try {
-    credentials = decryptSlackCredentials(
+    credentials = decryptSlackCredentialsWithKeys(
       destination.encryptedCredentials,
       encryptionSecret
     );
@@ -438,14 +464,15 @@ export async function dispatchSlackToDestination(options: {
 }
 
 /**
- * Retries a previously failed delivery for the owning user, enforcing active
- * integration status so revoked destinations can never be retried.
+ * Retries a previously failed delivery for the owning user using an atomic
+ * conditional claim (`status = 'failed' -> 'processing'`), guaranteeing
+ * concurrent manual or automatic retries cannot send duplicate messages.
  */
 export async function retrySlackDeliveryById(options: {
   store: SlackDeliveryStore;
   deliveryId: string;
   userId: string;
-  encryptionSecret: string;
+  encryptionSecret: string | readonly string[];
   fetchFn?: FetchLike;
   appUrl?: string | null;
   now?: Date;
@@ -453,54 +480,135 @@ export async function retrySlackDeliveryById(options: {
   const { store, deliveryId, userId, encryptionSecret } = options;
   const now = options.now ?? new Date();
 
-  const delivery = await store.getDeliveryById(deliveryId, userId);
-  if (!delivery || delivery.userId !== userId) {
-    return { outcome: "unauthorized", retryable: false };
-  }
-
-  if (delivery.status === "sent") {
-    return {
-      outcome: "duplicate",
-      retryable: false,
-      deliveryId: delivery.id,
-    };
-  }
-
-  const destination = await store.getDestinationById(delivery.integrationId);
-  if (!destination || destination.userId !== userId) {
-    return { outcome: "unauthorized", retryable: false };
-  }
-
-  if (destination.status !== "active") {
-    await store.markDeliverySkipped({
-      deliveryId: delivery.id,
-      errorMessage: "Slack integration was revoked; retry cancelled.",
-      now,
-    });
-    return {
-      outcome: "revoked",
-      retryable: false,
-      deliveryId: delivery.id,
-    };
-  }
-
-  const nextAttempt = delivery.attemptCount + 1;
-  const eventInput = rebuildEventFromDelivery(delivery);
-  const payload = buildSlackNotificationPayload(eventInput, {
-    appUrl: options.appUrl,
-    channelId: destination.channelId,
+  const claimed = await store.claimDeliveryForRetry({
+    deliveryId,
+    userId,
+    now,
   });
 
-  let credentials: SlackStoredCredentials;
+  if (!claimed) {
+    const existing = await store.getDeliveryById(deliveryId, userId);
+    if (!existing || existing.userId !== userId) {
+      return { outcome: "unauthorized", retryable: false };
+    }
+    if (existing.status === "sent") {
+      return {
+        outcome: "duplicate",
+        retryable: false,
+        deliveryId: existing.id,
+      };
+    }
+    if (existing.status === "skipped") {
+      return {
+        outcome: "revoked",
+        retryable: false,
+        deliveryId: existing.id,
+      };
+    }
+    return {
+      outcome: "conflict",
+      retryable: false,
+      deliveryId: existing.id,
+    };
+  }
+
+  const nextAttempt = claimed.attemptCount + 1;
+
   try {
-    credentials = decryptSlackCredentials(
-      destination.encryptedCredentials,
-      encryptionSecret
-    );
+    const destination = await store.getDestinationById(claimed.integrationId);
+    if (!destination || destination.userId !== userId) {
+      await store.markDeliverySkipped({
+        deliveryId: claimed.id,
+        errorMessage: "Slack integration is unavailable for this delivery.",
+        now,
+      });
+      return { outcome: "unauthorized", retryable: false };
+    }
+
+    if (destination.status !== "active") {
+      await store.markDeliverySkipped({
+        deliveryId: claimed.id,
+        errorMessage: "Slack integration was revoked; retry cancelled.",
+        now,
+      });
+      return {
+        outcome: "revoked",
+        retryable: false,
+        deliveryId: claimed.id,
+      };
+    }
+
+    const eventInput = rebuildEventFromDelivery(claimed);
+    const payload = buildSlackNotificationPayload(eventInput, {
+      appUrl: options.appUrl,
+      channelId: destination.channelId,
+    });
+
+    let credentials: SlackStoredCredentials;
+    try {
+      credentials = decryptSlackCredentialsWithKeys(
+        destination.encryptedCredentials,
+        encryptionSecret
+      );
+    } catch (error) {
+      const errorMessage = sanitizeErrorForLog(error);
+      await store.markDeliveryFailed({
+        deliveryId: claimed.id,
+        attemptCount: nextAttempt,
+        httpStatus: null,
+        errorMessage,
+        now,
+      });
+      return {
+        outcome: "failed",
+        retryable: false,
+        deliveryId: claimed.id,
+        httpStatus: null,
+        errorMessage,
+      };
+    }
+
+    const result = await sendSlackMessage({
+      destination,
+      credentials,
+      payload,
+      fetchFn: options.fetchFn,
+    });
+
+    if (result.ok) {
+      await store.markDeliverySent({
+        deliveryId: claimed.id,
+        attemptCount: nextAttempt,
+        httpStatus: result.httpStatus ?? 200,
+        now,
+      });
+      return {
+        outcome: "sent",
+        retryable: false,
+        deliveryId: claimed.id,
+        httpStatus: result.httpStatus,
+      };
+    }
+
+    await store.markDeliveryFailed({
+      deliveryId: claimed.id,
+      attemptCount: nextAttempt,
+      httpStatus: result.httpStatus,
+      errorMessage: result.errorMessage ?? "Slack delivery failed.",
+      now,
+    });
+
+    return {
+      outcome: "failed",
+      retryable: result.retryable,
+      deliveryId: claimed.id,
+      httpStatus: result.httpStatus,
+      errorMessage: result.errorMessage,
+    };
   } catch (error) {
     const errorMessage = sanitizeErrorForLog(error);
     await store.markDeliveryFailed({
-      deliveryId: delivery.id,
+      deliveryId: claimed.id,
       attemptCount: nextAttempt,
       httpStatus: null,
       errorMessage,
@@ -509,49 +617,11 @@ export async function retrySlackDeliveryById(options: {
     return {
       outcome: "failed",
       retryable: false,
-      deliveryId: delivery.id,
+      deliveryId: claimed.id,
       httpStatus: null,
       errorMessage,
     };
   }
-
-  const result = await sendSlackMessage({
-    destination,
-    credentials,
-    payload,
-    fetchFn: options.fetchFn,
-  });
-
-  if (result.ok) {
-    await store.markDeliverySent({
-      deliveryId: delivery.id,
-      attemptCount: nextAttempt,
-      httpStatus: result.httpStatus ?? 200,
-      now,
-    });
-    return {
-      outcome: "sent",
-      retryable: false,
-      deliveryId: delivery.id,
-      httpStatus: result.httpStatus,
-    };
-  }
-
-  await store.markDeliveryFailed({
-    deliveryId: delivery.id,
-    attemptCount: nextAttempt,
-    httpStatus: result.httpStatus,
-    errorMessage: result.errorMessage ?? "Slack delivery failed.",
-    now,
-  });
-
-  return {
-    outcome: "failed",
-    retryable: result.retryable,
-    deliveryId: delivery.id,
-    httpStatus: result.httpStatus,
-    errorMessage: result.errorMessage,
-  };
 }
 
 function rebuildEventFromDelivery(
@@ -593,28 +663,118 @@ function rebuildEventFromDelivery(
   };
 }
 
+export interface HydratedMeetingData {
+  id: string;
+  name: string;
+  scheduledAt: Date | string | null;
+  startedAt: Date | string | null;
+  endedAt: Date | string | null;
+  summary: string | null;
+}
+
+export interface SlackEventHydrationLoader {
+  getMeeting: (
+    meetingId: string,
+    userId: string
+  ) => Promise<HydratedMeetingData | null>;
+  getFollowUpTasks?: (
+    meetingId: string,
+    userId: string,
+    lifecycleKey?: string | null
+  ) => Promise<{ tasks: SlackFollowUpTaskSummary[]; totalCount: number }>;
+}
+
 /**
- * Enqueues a Slack notification event while isolating any queue/network error
- * so meeting creation, cancellation, processing, and task extraction continue.
+ * Loads meeting metadata and follow-up task context server-side at dispatch
+ * time from minimal Inngest identifiers so unredacted meeting titles,
+ * summaries, and tasks never enter Inngest event history.
+ */
+export async function hydrateSlackDispatchEventWith(
+  loader: SlackEventHydrationLoader,
+  event: SlackInngestEventData
+): Promise<SlackDispatchEventInput | null> {
+  const meeting = await loader.getMeeting(event.meetingId, event.userId);
+  if (!meeting) {
+    return null;
+  }
+
+  const scheduledAtIso =
+    meeting.scheduledAt instanceof Date &&
+    !Number.isNaN(meeting.scheduledAt.getTime())
+      ? meeting.scheduledAt.toISOString()
+      : typeof meeting.scheduledAt === "string"
+        ? meeting.scheduledAt
+        : null;
+
+  const startMs = meeting.startedAt ? new Date(meeting.startedAt).getTime() : NaN;
+  const endMs = meeting.endedAt ? new Date(meeting.endedAt).getTime() : NaN;
+  const durationSeconds =
+    Number.isFinite(startMs) && Number.isFinite(endMs)
+      ? Math.max(0, Math.round((endMs - startMs) / 1000))
+      : null;
+
+  let followUpTasks: SlackFollowUpTaskSummary[] | undefined;
+  let followUpTaskCount: number | undefined;
+  if (
+    event.eventType === "meeting.follow_up_tasks_generated" &&
+    loader.getFollowUpTasks
+  ) {
+    const loaded = await loader.getFollowUpTasks(
+      event.meetingId,
+      event.userId,
+      event.lifecycleKey
+    );
+    followUpTasks = loaded.tasks;
+    followUpTaskCount = loaded.totalCount;
+  }
+
+  return {
+    eventType: event.eventType,
+    userId: event.userId,
+    meetingId: meeting.id,
+    meetingName: meeting.name || "Untitled meeting",
+    lifecycleKey: event.lifecycleKey ?? null,
+    scheduledAt: scheduledAtIso,
+    durationSeconds:
+      event.eventType === "meeting.completed" ? durationSeconds : null,
+    summaryPreview:
+      event.eventType === "meeting.completed" ? meeting.summary : null,
+    followUpTasks,
+    followUpTaskCount,
+  };
+}
+
+/**
+ * Enqueues a minimal identifier-only Slack notification event while isolating
+ * any queue/network error so meeting workflows continue uninterrupted.
  */
 export async function emitSlackLifecycleNotificationWith(
   sendEvent: (payload: {
     id: string;
     name: "notifications/slack.dispatch";
-    data: SlackDispatchEventInput;
+    data: SlackInngestEventData;
   }) => Promise<unknown>,
-  event: SlackDispatchEventInput,
+  event: SlackInngestEventData,
   onError: (meta: { eventType: string; meetingId: string; error: string }) => void = (
     meta
   ) => console.error("Failed to enqueue Slack notification", meta)
 ): Promise<{ enqueued: boolean }> {
   const lifecyclePart = event.lifecycleKey?.trim() || "default";
   const id = `slack:${event.eventType}:${event.meetingId}:${lifecyclePart}`;
+  const minimalData: SlackInngestEventData = {
+    eventType: event.eventType,
+    userId: event.userId,
+    meetingId: event.meetingId,
+    ...(event.lifecycleKey?.trim()
+      ? { lifecycleKey: event.lifecycleKey.trim() }
+      : {}),
+  };
+
   try {
     await sendEvent({
       id,
       name: "notifications/slack.dispatch",
-      data: event,
+      data: minimalData,
     });
     return { enqueued: true };
   } catch (error) {

@@ -22,6 +22,7 @@ import {
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -30,7 +31,13 @@ import {
 
 import { AGENT_TEMPLATES } from "../../constants/templates";
 import { AgentGetOne } from "../../types";
-import { agentsInsertSchema, AGENT_VOICES } from "../../schemas";
+import {
+  AGENT_INSTRUCTIONS_MAX_LENGTH,
+  AGENT_NAME_MAX_LENGTH,
+  AGENT_VOICES,
+  agentVoiceSchema,
+  agentsInsertSchema,
+} from "../../schemas";
 
 const VOICE_LABELS: Record<(typeof AGENT_VOICES)[number], string> = {
   alloy: "Alloy — balanced and neutral",
@@ -57,6 +64,7 @@ export const AgentForm = ({
   const trpc = useTRPC();
   const queryClient = useQueryClient();
   const isEdit = !!initialValues?.id;
+  const initialVoice = agentVoiceSchema.safeParse(initialValues?.voice);
 
   const createAgent = useMutation(
     trpc.agents.create.mutationOptions({
@@ -81,9 +89,16 @@ export const AgentForm = ({
           queryClient.invalidateQueries(trpc.dashboard.getOverview.queryOptions()),
         ]);
         if (initialValues?.id) {
-          await queryClient.invalidateQueries(
-            trpc.agents.getOne.queryOptions({ id: initialValues.id })
-          );
+          await Promise.all([
+            queryClient.invalidateQueries(
+              trpc.agents.getOne.queryOptions({ id: initialValues.id })
+            ),
+            queryClient.invalidateQueries(
+              trpc.agents.listVersions.queryOptions({
+                agentId: initialValues.id,
+              })
+            ),
+          ]);
         }
         onSuccess?.();
       },
@@ -91,12 +106,16 @@ export const AgentForm = ({
     })
   );
 
-  const form = useForm<z.infer<typeof agentsInsertSchema>>({
+  const form = useForm<
+    z.input<typeof agentsInsertSchema>,
+    unknown,
+    z.output<typeof agentsInsertSchema>
+  >({
     resolver: zodResolver(agentsInsertSchema),
     defaultValues: {
       name: initialValues?.name ?? "",
       instructions: initialValues?.instructions ?? "",
-      voice: initialValues?.voice ?? "alloy",
+      voice: initialVoice.success ? initialVoice.data : "alloy",
     },
   });
 
@@ -117,7 +136,7 @@ export const AgentForm = ({
     });
   };
 
-  const onSubmit = (values: z.infer<typeof agentsInsertSchema>) => {
+  const onSubmit = (values: z.output<typeof agentsInsertSchema>) => {
     if (isEdit) {
       updateAgent.mutate({ ...values, id: initialValues.id });
     } else {
@@ -188,6 +207,9 @@ export const AgentForm = ({
                   placeholder="Enter agent name (e.g., Study Buddy)"
                 />
               </FormControl>
+              <FormDescription>
+                Up to {AGENT_NAME_MAX_LENGTH.toLocaleString("en-US")} characters.
+              </FormDescription>
               <FormMessage />
             </FormItem>
           )}
@@ -206,6 +228,9 @@ export const AgentForm = ({
                   className="min-h-48 resize-y"
                 />
               </FormControl>
+              <FormDescription>
+                Up to {AGENT_INSTRUCTIONS_MAX_LENGTH.toLocaleString("en-US")} characters.
+              </FormDescription>
               <FormMessage />
             </FormItem>
           )}

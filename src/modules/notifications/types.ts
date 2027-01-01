@@ -48,6 +48,19 @@ export interface SlackFollowUpTaskSummary {
   priority: "low" | "medium" | "high";
 }
 
+/**
+ * Minimal identifier-only payload stored in Inngest event history.
+ * Meeting titles, summaries, and follow-up task descriptions are loaded and
+ * redacted server-side at dispatch time so unredacted text never enters
+ * Inngest event payloads.
+ */
+export interface SlackInngestEventData {
+  eventType: SlackNotificationEventType;
+  userId: string;
+  meetingId: string;
+  lifecycleKey?: string | null;
+}
+
 export interface SlackDispatchEventInput {
   eventType: SlackNotificationEventType;
   userId: string;

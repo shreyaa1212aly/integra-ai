@@ -112,7 +112,7 @@ This PR assignment does not replace the separate issue-assignment requirement. A
 
 ## 4. Continuous integration — `ci.yml`
 
-**Triggers:** pull requests targeting `main` and pushes to `main`. The workflow uses Node.js 20, checks out the code, and installs dependencies with:
+**Triggers:** pull requests targeting `main` and pushes to `main`. The workflow uses Node.js 22.22.0, checks out the code, and installs dependencies with:
 
 ```bash
 npm install --legacy-peer-deps --no-audit --no-fund

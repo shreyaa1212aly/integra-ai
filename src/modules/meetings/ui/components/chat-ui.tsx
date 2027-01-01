@@ -25,13 +25,30 @@ interface ChatUIProps {
   userImage: string | undefined;
 }
 
-export const ChatUI = ({
+export const ChatUI = (props: ChatUIProps) => {
+  const [attempt, setAttempt] = useState(0);
+
+  return (
+    <ChatUISession
+      key={attempt}
+      {...props}
+      onRetry={() => setAttempt((current) => current + 1)}
+    />
+  );
+};
+
+interface ChatUISessionProps extends ChatUIProps {
+  onRetry: () => void;
+}
+
+const ChatUISession = ({
   meetingId,
   meetingName,
   userId,
   userName,
   userImage,
-}: ChatUIProps) => {
+  onRetry,
+}: ChatUISessionProps) => {
   const trpc = useTRPC();
   const { mutateAsync: generateChatToken } = useMutation(
     trpc.meetings.generateChatToken.mutationOptions()
@@ -42,7 +59,6 @@ export const ChatUI = ({
     "connecting" | "connected" | "disconnected" | "reconnecting"
   >("connecting");
   const [initializationError, setInitializationError] = useState<string>();
-  const [attempt, setAttempt] = useState(0);
   const tokenProvider = useCallback(async () => {
     try {
       const token = await generateChatToken();
@@ -53,7 +69,7 @@ export const ChatUI = ({
       setInitializationError("We couldn't connect to chat. Please try again.");
       throw error;
     }
-  }, [generateChatToken, attempt]);
+  }, [generateChatToken]);
 
   const client = useCreateChatClient({
     apiKey: process.env.NEXT_PUBLIC_STREAM_CHAT_API_KEY!,
@@ -100,10 +116,7 @@ export const ChatUI = ({
 
   const retry = () => {
     if (initializationError) {
-      setInitializationError(undefined);
-      setConnectionState("connecting");
-      setChannel(undefined);
-      setAttempt((current) => current + 1);
+      onRetry();
     }
   };
 

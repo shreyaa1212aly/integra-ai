@@ -21,6 +21,14 @@ export interface SlackOAuthStatePayload {
 const CIPHERTEXT_PREFIX = "v1";
 const IV_BYTES = 12;
 
+let warnedEncryptionFallback = false;
+let warnedOAuthStateFallback = false;
+
+export function resetSlackCryptoWarningsForTest(): void {
+  warnedEncryptionFallback = false;
+  warnedOAuthStateFallback = false;
+}
+
 function deriveAesKey(secret: string): Buffer {
   const trimmed = secret.trim();
   if (!trimmed) {
@@ -42,29 +50,79 @@ function deriveOAuthStateKey(secret: string): Buffer {
 }
 
 export function getSlackEncryptionSecret(): string {
-  const secret =
+  const dedicated =
+    process.env.SLACK_ENCRYPTION_KEY?.trim() ||
     process.env.SLACK_CREDENTIALS_ENCRYPTION_KEY?.trim() ||
-    process.env.BETTER_AUTH_SECRET?.trim() ||
     "";
-  if (!secret) {
+  if (dedicated) {
+    return dedicated;
+  }
+
+  if (process.env.NODE_ENV === "production") {
     throw new Error(
-      "SLACK_CREDENTIALS_ENCRYPTION_KEY (or BETTER_AUTH_SECRET) must be configured."
+      "SLACK_ENCRYPTION_KEY must be configured in production."
     );
   }
-  return secret;
+
+  const devFallback = process.env.BETTER_AUTH_SECRET?.trim() || "";
+  if (devFallback) {
+    if (!warnedEncryptionFallback) {
+      warnedEncryptionFallback = true;
+      console.warn(
+        "[slack-crypto] SLACK_ENCRYPTION_KEY is not set; falling back to BETTER_AUTH_SECRET in non-production mode."
+      );
+    }
+    return devFallback;
+  }
+
+  throw new Error("SLACK_ENCRYPTION_KEY must be configured.");
+}
+
+/**
+ * Returns the active encryption key followed by any configured previous keys
+ * (`SLACK_ENCRYPTION_KEY_PREVIOUS`) to support zero-downtime key rotation.
+ */
+export function getSlackEncryptionSecrets(): string[] {
+  const primary = getSlackEncryptionSecret();
+  const previousRaw = process.env.SLACK_ENCRYPTION_KEY_PREVIOUS?.trim() || "";
+  if (!previousRaw) {
+    return [primary];
+  }
+  const extras = previousRaw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0 && item !== primary);
+  return [primary, ...extras];
 }
 
 export function getSlackOAuthStateSecret(): string {
-  const secret =
+  const dedicated = process.env.SLACK_OAUTH_STATE_SECRET?.trim() || "";
+  if (dedicated) {
+    return dedicated;
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "SLACK_OAUTH_STATE_SECRET must be configured in production."
+    );
+  }
+
+  const devFallback =
+    process.env.SLACK_ENCRYPTION_KEY?.trim() ||
     process.env.SLACK_CREDENTIALS_ENCRYPTION_KEY?.trim() ||
     process.env.BETTER_AUTH_SECRET?.trim() ||
     "";
-  if (!secret) {
-    throw new Error(
-      "SLACK_CREDENTIALS_ENCRYPTION_KEY (or BETTER_AUTH_SECRET) must be configured for OAuth state signing."
-    );
+  if (devFallback) {
+    if (!warnedOAuthStateFallback) {
+      warnedOAuthStateFallback = true;
+      console.warn(
+        "[slack-crypto] SLACK_OAUTH_STATE_SECRET is not set; falling back to development secret in non-production mode."
+      );
+    }
+    return devFallback;
   }
-  return secret;
+
+  throw new Error("SLACK_OAUTH_STATE_SECRET must be configured.");
 }
 
 /**
@@ -93,8 +151,8 @@ export function encryptSlackCredentials(
 }
 
 /**
- * Decrypts and validates stored Slack credentials. Fails closed on malformed,
- * empty, or tampered ciphertext.
+ * Decrypts and validates stored Slack credentials. Fails closed with a
+ * sanitized error on malformed, empty, corrupted, or key-mismatched ciphertext.
  */
 export function decryptSlackCredentials(
   ciphertext: string,
@@ -111,22 +169,31 @@ export function decryptSlackCredentials(
 
   const [, ivB64, tagB64, dataB64] = parts;
   const key = deriveAesKey(secret);
-  const iv = Buffer.from(ivB64, "base64url");
-  const tag = Buffer.from(tagB64, "base64url");
-  const encrypted = Buffer.from(dataB64, "base64url");
 
-  if (iv.length !== IV_BYTES || tag.length !== 16) {
-    throw new Error("Invalid Slack credential envelope.");
+  let parsed: Partial<SlackStoredCredentials>;
+  try {
+    const iv = Buffer.from(ivB64, "base64url");
+    const tag = Buffer.from(tagB64, "base64url");
+    const encrypted = Buffer.from(dataB64, "base64url");
+
+    if (iv.length !== IV_BYTES || tag.length !== 16 || encrypted.length === 0) {
+      throw new Error("Invalid Slack credential envelope.");
+    }
+
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([
+      decipher.update(encrypted),
+      decipher.final(),
+    ]).toString("utf8");
+
+    parsed = JSON.parse(decrypted) as Partial<SlackStoredCredentials>;
+  } catch {
+    throw new Error(
+      "Unable to decrypt stored Slack credentials. Verify encryption key configuration or reconnect the integration."
+    );
   }
 
-  const decipher = createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(tag);
-  const decrypted = Buffer.concat([
-    decipher.update(encrypted),
-    decipher.final(),
-  ]).toString("utf8");
-
-  const parsed = JSON.parse(decrypted) as Partial<SlackStoredCredentials>;
   if (
     parsed.authMode === "webhook" &&
     typeof parsed.webhookUrl === "string" &&
@@ -143,6 +210,35 @@ export function decryptSlackCredentials(
   }
 
   throw new Error("Decrypted Slack credentials payload is invalid.");
+}
+
+/**
+ * Attempts decryption across a list of candidate keys (current key followed
+ * by previous rotation keys). Always fails closed with a sanitized error.
+ */
+export function decryptSlackCredentialsWithKeys(
+  ciphertext: string,
+  secrets: string | readonly string[]
+): SlackStoredCredentials {
+  const candidates = (typeof secrets === "string" ? [secrets] : secrets).filter(
+    (item) => typeof item === "string" && item.trim().length > 0
+  );
+  if (candidates.length === 0) {
+    throw new Error("Slack credentials encryption secret is missing.");
+  }
+
+  let lastError: unknown;
+  for (const secret of candidates) {
+    try {
+      return decryptSlackCredentials(ciphertext, secret);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Unable to decrypt stored Slack credentials.");
 }
 
 /**

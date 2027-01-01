@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useRef, useState } from "react";
 import { CallingState, StreamTheme, useCall } from "@stream-io/video-react-sdk";
@@ -31,7 +31,9 @@ export const CallUI = ({ meetingName, agentId, agentName }: Props) => {
     leaving.current = true;
 
     try {
-      if (call.state.callingState !== CallingState.LEFT) {
+      const isCallLeft = () => call.state.callingState === CallingState.LEFT;
+
+      if (!isCallLeft()) {
         // Only the host ends the meeting for everyone. Anyone else just
         // leaves, so the rest of the call keeps going.
         if (call.isCreatedByMe) {
@@ -42,7 +44,7 @@ export const CallUI = ({ meetingName, agentId, agentName }: Props) => {
           }
         }
 
-        if (call.state.callingState !== CallingState.LEFT) {
+        if (!isCallLeft()) {
           try {
             await call.leave();
           } catch (error) {

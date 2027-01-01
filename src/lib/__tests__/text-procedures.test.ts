@@ -73,9 +73,21 @@ test("agent and meeting mutations write normalized text", async (t) => {
     await assert.rejects(agents[method]({ ...agent, instructions: " " }), {
       code: "BAD_REQUEST",
     });
+    await assert.rejects(
+      agents[method]({ ...agent, name: "x".repeat(101) }),
+      { code: "BAD_REQUEST" },
+    );
+    await assert.rejects(
+      agents[method]({ ...agent, instructions: "x".repeat(4001) }),
+      { code: "BAD_REQUEST" },
+    );
     await assert.rejects(meetings[method]({ ...meeting, name: " " }), {
       code: "BAD_REQUEST",
     });
+    await assert.rejects(
+      meetings[method]({ ...meeting, name: "x".repeat(201) }),
+      { code: "BAD_REQUEST" },
+    );
     await assert.rejects(
       meetings[method]({ ...meeting, agenda: "x".repeat(4001) }),
       { code: "BAD_REQUEST" },

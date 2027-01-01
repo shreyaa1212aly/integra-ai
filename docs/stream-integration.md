@@ -104,7 +104,12 @@ await streamVideo.upsertUsers([
 The protected `meetings.generateChatToken` mutation creates a Chat token for the authenticated user's ID and provisions that user with `streamChat.upsertUser`. Chat uses the same name, fallback avatar and regular user role as Video:
 
 ```ts
-const token = streamChat.createToken(ctx.auth.user.id);
+const now = Math.floor(Date.now() / 1000);
+const token = streamChat.createToken(
+  ctx.auth.user.id,
+  now + 3600,
+  now - 60
+);
 await streamChat.upsertUser(
   withRegularStreamRole({
     id: ctx.auth.user.id,
@@ -130,10 +135,8 @@ npx tsx --test src/modules/meetings/server/__tests__/stream-user.test.ts
 In [`src/modules/meetings/server/procedures.ts`](../src/modules/meetings/server/procedures.ts), `generateToken`:
 
 1. Upserts the authenticated user into Stream Video with their Integra ID, name, image and enforced `user` role. If the auth profile has no image, it generates an initials avatar.
-2. Sets `exp` to the current Unix time plus 3,600 seconds.
-3. Calls `streamVideo.generateUserToken` for the authenticated user's ID and returns the token.
-
-The procedure also passes `validity_in_seconds` using a value calculated as the current Unix time minus 60 seconds (`issuedAt`). That value is not a separate refresh interval. The explicit `exp` in this code is one hour in the future; consult the installed Stream SDK's token API before changing the additional option.
+2. Computes `now = Math.floor(Date.now() / 1000)`, sets `exp` to `now + 3600` (1 hour), and sets `iat` to `now - 60` (backdated by 60 seconds so small clock differences between this server and Stream do not make a new token look issued in the future).
+3. Calls `streamVideo.generateUserToken({ user_id: ctx.auth.user.id, exp: expirationTime, iat: issuedAt })` for the authenticated user's ID and returns the token.
 
 [`CallConnect`](../src/modules/call/ui/components/call-connect.tsx) supplies the mutation as the Video SDK's `tokenProvider`. The browser does not receive the Video secret.
 
@@ -141,11 +144,11 @@ The procedure also passes `validity_in_seconds` using a value calculated as the 
 
 The `generateChatToken` protected mutation in [`src/modules/meetings/server/procedures.ts`](../src/modules/meetings/server/procedures.ts):
 
-1. Creates a Chat token for `ctx.auth.user.id` with `streamChat.createToken`.
+1. Computes `now = Math.floor(Date.now() / 1000)` and creates a Chat token for `ctx.auth.user.id` with `streamChat.createToken(ctx.auth.user.id, now + 3600, now - 60)`.
 2. Upserts the ID, name and image with the enforced `user` role.
 3. Returns the token string directly to the provider in `ChatUI`.
 
-No expiry argument is supplied to `createToken` here, so this repository does not set a Chat token lifetime explicitly. [`ChatUI`](../src/modules/meetings/ui/components/chat-ui.tsx) supplies a token-provider callback to `useCreateChatClient`; the callback requests a token from the protected mutation and throws on failure. The code does not implement a separate token refresh timer.
+Chat tokens explicitly expire after **1 hour** (`exp = now + 3600`) so a leaked token does not remain valid indefinitely, and `iat` is backdated by **60 seconds** (`now - 60`) to allow for small clock differences. [`ChatUI`](../src/modules/meetings/ui/components/chat-ui.tsx) supplies a token-provider callback to `useCreateChatClient`; the callback requests a token from the protected mutation and throws on failure. The code does not implement a separate client-side token refresh timer.
 
 ## Client Provider Lifecycle
 

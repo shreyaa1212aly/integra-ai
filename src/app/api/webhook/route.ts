@@ -1,5 +1,5 @@
 import OpenAI from "openai";
-import { and, eq, inArray, not } from "drizzle-orm";
+import { and, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { ChatCompletionMessageParam } from "openai/resources/index.mjs";
 
@@ -13,16 +13,36 @@ import {
 } from "@stream-io/node-sdk";
 
 import { db } from "@/db";
-import { agents, meetings, user, webhookEvents } from "@/db/schema";
+import {
+  agents,
+  meetingAccessPolicies,
+  meetings,
+  user,
+  webhookEvents,
+} from "@/db/schema";
+import {
+  isAskAiAllowedByMediaPolicy,
+  reserveAskAiReplyForMediaPolicy,
+} from "@/modules/meetings/server/ask-ai-rate-limit";
+import { applyRetentionGuardedMediaWebhook } from "@/modules/retention/server/webhook-guard";
 import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/meetings/server/webhook-events";
+import { openaiModels } from "@/lib/openai-models";
 import { streamVideo } from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
 import { generateAvatarUri } from "@/lib/avatar";
+import { getAskAiHistory } from "@/lib/ask-ai-history";
 import { streamChat } from "@/lib/stream-chat";
 import { shouldEndCallAfterParticipantLeft } from "@/modules/call/server/participant-left";
 import { fetchTranscriptText, parseTranscript } from "@/modules/meetings/server/fetch-transcript";
+import {
+  resolveEffectiveMediaPolicy,
+  validateProviderAssetUrl,
+} from "@/modules/meetings/server/media-access";
 import { buildMeetingAgentInstructions } from "@/modules/meetings/utils/build-meeting-agent-instructions";
+import { SUMMARY_FAILURE_MESSAGE } from "@/modules/meetings/utils/summary-processing";
+import { handleTranscriptReady } from "@/modules/meetings/server/transcript-ready";
 import { verifyWebhookApiKey } from "@/lib/webhook-auth";
+import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
 
 const openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
 // Keep transcript evidence conservative; roughly 3,000 tokens at typical English density.
@@ -62,7 +82,7 @@ async function loadTranscriptContext(transcriptUrl: string | null) {
       const remaining = MAX_TRANSCRIPT_CONTEXT_CHARS - context.length;
       if (remaining <= 0) break;
       if (line.length > remaining) {
-        context += `${line.slice(0, Math.max(0, remaining - 1))}Ã¢â‚¬Â¦`;
+        context += `${line.slice(0, Math.max(0, remaining - 1))}…`;
         break;
       }
       context += line;
@@ -164,6 +184,12 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     if (!existingMeeting) {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
     }
+    if (existingMeeting.redactedAt) {
+      return NextResponse.json({
+        status: "skipped",
+        reason: "meeting_redacted",
+      });
+    }
     if (!existingMeeting.agentId) {
       return NextResponse.json({ skipped: true });
     }
@@ -204,6 +230,16 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
           existingMeeting.agenda
         ),
         voice: existingAgent.voice || "alloy",
+      });
+
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.started",
+        meeting: {
+          ...existingMeeting,
+          status: "active",
+          startedAt,
+        },
+        idempotencyKey: `meeting.started:${existingMeeting.id}:${eventId}`,
       });
     } catch (error) {
       // Restore eligibility for a retry unless the meeting has already moved on.
@@ -253,13 +289,22 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    await db
+    const [endedMeeting] = await db
       .update(meetings)
       .set({
         status: "processing",
         endedAt: new Date(),
       })
-      .where(and(eq(meetings.id, meetingId), eq(meetings.status, "active")));
+      .where(and(eq(meetings.id, meetingId), eq(meetings.status, "active")))
+      .returning();
+
+    if (endedMeeting) {
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.ended",
+        meeting: endedMeeting,
+        idempotencyKey: `meeting.ended:${endedMeeting.id}:${eventId}`,
+      });
+    }
   } else if (eventType === "call.transcription_ready") {
     const event = payload as CallTranscriptionReadyEvent;
     const meetingId = event.call_cid?.split(":")[1]?.trim();
@@ -268,36 +313,147 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    const transcriptUrl = event.call_transcription?.url?.trim();
-    if (!transcriptUrl) {
+    const rawTranscriptUrl = event.call_transcription?.url?.trim();
+    const validatedTranscript = validateProviderAssetUrl(rawTranscriptUrl);
+    if (!validatedTranscript.ok) {
       return NextResponse.json(
-        { error: "Missing transcript URL" },
+        { error: "Invalid or missing transcript URL" },
         { status: 400 }
       );
     }
+    const transcriptUrl = validatedTranscript.url;
 
-    const [updatedMeeting] = await db
-      .update(meetings)
-      .set({
-        transcriptUrl,
-      })
-      .where(eq(meetings.id, meetingId))
-      .returning();
+    const result = await handleTranscriptReady(
+      {
+        async findMeeting(id) {
+          const [row] = await db
+            .select({
+              id: meetings.id,
+              status: meetings.status,
+              summary: meetings.summary,
+              transcriptUrl: meetings.transcriptUrl,
+              endedAt: meetings.endedAt,
+            })
+            .from(meetings)
+            .where(eq(meetings.id, id));
+          return row ?? null;
+        },
+        async claimForProcessing({
+          meetingId: targetId,
+          fromStatus,
+          expectedSummary,
+          transcriptUrl: nextTranscriptUrl,
+          now,
+        }) {
+          const conditions = [
+            eq(meetings.id, targetId),
+            eq(meetings.status, fromStatus),
+          ];
+          if (fromStatus === "processing") {
+            conditions.push(
+              or(
+                isNull(meetings.transcriptUrl),
+                sql`btrim(${meetings.transcriptUrl}) = ''`
+              )!
+            );
+          }
+          if (expectedSummary !== undefined) {
+            conditions.push(eq(meetings.summary, expectedSummary));
+          }
 
-    if (!updatedMeeting) {
+          const updates: {
+            transcriptUrl: string;
+            status: "processing";
+            updatedAt: Date;
+            summary?: null;
+            endedAt?: Date;
+          } = {
+            transcriptUrl: nextTranscriptUrl,
+            status: "processing",
+            updatedAt: now,
+          };
+          if (fromStatus === "cancelled") {
+            updates.summary = null;
+          }
+          if (fromStatus === "active") {
+            updates.endedAt = now;
+          }
+
+          const guardResult = await applyRetentionGuardedMediaWebhook({
+            meetingId: targetId,
+            asset: "transcript",
+            url: nextTranscriptUrl,
+            extraWhere: conditions,
+            extraSet: updates,
+          });
+          if (guardResult.status === "updated") {
+            return { id: guardResult.meetingId };
+          }
+          if (guardResult.status === "not_found") {
+            return { notFound: true };
+          }
+          return { skipped: true, reason: guardResult.reason };
+        },
+        async markDispatchFailed({
+          meetingId: targetId,
+          transcriptUrl: claimedTranscriptUrl,
+          now,
+        }) {
+          await db
+            .update(meetings)
+            .set({
+              status: "cancelled",
+              summary: SUMMARY_FAILURE_MESSAGE,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(meetings.id, targetId),
+                eq(meetings.status, "processing"),
+                eq(meetings.transcriptUrl, claimedTranscriptUrl)
+              )
+            );
+        },
+      },
+      async (dispatchedMeetingId, dispatchedTranscriptUrl) => {
+        await runEffect("summary", () =>
+          inngest.send({
+            id: eventId,
+            name: "meetings/processing",
+            data: {
+              meetingId: dispatchedMeetingId,
+              transcriptUrl: dispatchedTranscriptUrl,
+            },
+          })
+        );
+      },
+      { meetingId, transcriptUrl }
+    );
+
+    if (result.outcome === "not_found") {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
     }
 
-    await runEffect("summary", () =>
-      inngest.send({
-        id: eventId,
-        name: "meetings/processing",
-        data: {
-          meetingId: updatedMeeting.id,
-          transcriptUrl,
-        },
-      })
-    );
+    if (result.outcome === "skipped") {
+      return NextResponse.json({
+        status: "skipped",
+        reason: result.reason,
+      });
+    }
+
+    if (result.outcome === "dispatched") {
+      const [webhookMeeting] = await db
+        .select()
+        .from(meetings)
+        .where(eq(meetings.id, result.meetingId));
+      if (webhookMeeting) {
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.transcription_ready",
+          meeting: webhookMeeting,
+          idempotencyKey: `meeting.transcription_ready:${webhookMeeting.id}:${eventId}`,
+        });
+      }
+    }
   } else if (eventType === "call.recording_ready") {
     const event = payload as CallRecordingReadyEvent;
     const meetingId = event.call_cid?.split(":")[1]?.trim();
@@ -306,24 +462,43 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    const recordingUrl = event.call_recording?.url?.trim();
-    if (!recordingUrl) {
+    const rawRecordingUrl = event.call_recording?.url?.trim();
+    const validatedRecording = validateProviderAssetUrl(rawRecordingUrl);
+    if (!validatedRecording.ok) {
       return NextResponse.json(
-        { error: "Missing recording URL" },
+        { error: "Invalid or missing recording URL" },
         { status: 400 }
       );
     }
+    const recordingUrl = validatedRecording.url;
 
-    const [updatedMeeting] = await db
-      .update(meetings)
-      .set({
-        recordingUrl,
-      })
-      .where(eq(meetings.id, meetingId))
-      .returning();
+    const guardResult = await applyRetentionGuardedMediaWebhook({
+      meetingId,
+      asset: "recording",
+      url: recordingUrl,
+    });
 
-    if (!updatedMeeting) {
+    if (guardResult.status === "not_found") {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
+    }
+
+    if (guardResult.status === "skipped") {
+      return NextResponse.json({
+        status: "skipped",
+        reason: guardResult.reason,
+      });
+    }
+
+    const [webhookMeeting] = await db
+      .select()
+      .from(meetings)
+      .where(eq(meetings.id, guardResult.meetingId));
+    if (webhookMeeting) {
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.recording_ready",
+        meeting: webhookMeeting,
+        idempotencyKey: `meeting.recording_ready:${webhookMeeting.id}:${eventId}`,
+      });
     }
   } else if (eventType === "message.new") {
     const event = payload as MessageNewEvent;
@@ -332,7 +507,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     const channelId = event.channel_id;
     const text = event.message?.text;
 
-    if (!userId || !channelId || !text) {
+    if (!userId || !channelId || !event.message || !text) {
       return NextResponse.json(
         { error: "Missing required field" },
         { status: 400 }
@@ -346,6 +521,12 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
 
     if (!existingMeeting) {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
+    }
+    if (existingMeeting.redactedAt) {
+      return NextResponse.json({
+        status: "skipped",
+        reason: "meeting_redacted",
+      });
     }
     if (!existingMeeting.agentId) {
       return NextResponse.json({ skipped: true });
@@ -361,9 +542,74 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     }
 
     if (userId !== existingAgent.id) {
-      const transcriptContext = await loadTranscriptContext(
-        existingMeeting.transcriptUrl
+      const [policyRow] = await db
+        .select()
+        .from(meetingAccessPolicies)
+        .where(eq(meetingAccessPolicies.meetingId, existingMeeting.id));
+      const effectivePolicy = resolveEffectiveMediaPolicy(policyRow);
+
+      if (!isAskAiAllowedByMediaPolicy(effectivePolicy)) {
+        return NextResponse.json({
+          status: "skipped",
+          reason: "meeting_media_access_denied",
+        });
+      }
+
+      const decision = await reserveAskAiReplyForMediaPolicy(
+        db,
+        channelId,
+        userId,
+        eventId,
+        effectivePolicy
       );
+      if (decision === "deny") {
+        return NextResponse.json({
+          status: "skipped",
+          reason: "meeting_media_access_denied",
+        });
+      }
+      if (decision === "skip") return NextResponse.json({ status: "ok" });
+
+      const channel = streamChat.channel("messaging", channelId);
+      const sendReply = async (reply: string) => {
+        const avatarUrl = generateAvatarUri({
+          seed: existingAgent.name,
+          variant: "botttsNeutral",
+        });
+
+        try {
+          await runEffect("chat-user", () =>
+            streamChat.upsertUser({
+              id: existingAgent.id,
+              name: existingAgent.name,
+              image: avatarUrl,
+            })
+          );
+
+          await runEffect("reply", () =>
+            channel.sendMessage({
+              text: reply,
+              user: {
+                id: existingAgent.id,
+                name: existingAgent.name,
+                image: avatarUrl,
+              },
+            })
+          );
+        } catch (error) {
+          console.error("Failed to send Ask AI message via Stream Chat:", error);
+          throw error;
+        }
+      };
+
+      if (decision === "notify") {
+        await sendReply("You've reached the Ask AI limit for this meeting. Please try again later.");
+        return NextResponse.json({ status: "ok" });
+      }
+
+      const transcriptContext = isAskAiAllowedByMediaPolicy(effectivePolicy)
+        ? await loadTranscriptContext(existingMeeting.transcriptUrl)
+        : null;
       const askAiInstructions = `
       You are an AI assistant helping the user revisit a recently completed meeting.
 
@@ -382,16 +628,15 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         existingMeeting.agenda
       )}`;
 
-      const channel = streamChat.channel("messaging", channelId);
       await channel.watch();
 
-      const previousMessages = channel.state.messages
-        .slice(-5)
-        .filter((msg) => msg.text && msg.text.trim() !== "")
-        .map<ChatCompletionMessageParam>((message) => ({
-          role: message.user?.id === existingAgent.id ? "assistant" : "user",
-          content: message.text || "",
-        }));
+      const previousMessages = getAskAiHistory(
+        channel.state.messages,
+        event.message.id
+      ).map<ChatCompletionMessageParam>((message) => ({
+        role: message.user?.id === existingAgent.id ? "assistant" : "user",
+        content: message.text || "",
+      }));
 
       const GPTResponse = await openaiClient.chat.completions.create({
         messages: [
@@ -407,7 +652,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
           ...previousMessages,
           { role: "user", content: text },
         ],
-        model: "gpt-4o",
+        model: openaiModels.chat,
       });
 
       const GPTResponseText = GPTResponse.choices[0].message.content;
@@ -419,34 +664,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         );
       }
 
-      const avatarUrl = generateAvatarUri({
-        seed: existingAgent.name,
-        variant: "botttsNeutral",
-      });
-
-      try {
-        await runEffect("chat-user", () =>
-          streamChat.upsertUser({
-            id: existingAgent.id,
-            name: existingAgent.name,
-            image: avatarUrl,
-          })
-        );
-
-        await runEffect("reply", () =>
-          channel.sendMessage({
-            text: GPTResponseText,
-            user: {
-              id: existingAgent.id,
-              name: existingAgent.name,
-              image: avatarUrl,
-            },
-          })
-        );
-      } catch (error) {
-        console.error("Failed to send Ask AI message via Stream Chat:", error);
-        throw error;
-      }
+      await sendReply(GPTResponseText);
     }
   }
 

@@ -1,7 +1,54 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
 
-import { meetingsInsertSchema, meetingsUpdateSchema } from "../schemas";
+import {
+  MEETING_NAME_MAX_LENGTH,
+  meetingsInsertSchema,
+  meetingsUpdateSchema,
+} from "../schemas";
+
+describe("meeting name validation", () => {
+  const meeting = { agentId: "agent-123" };
+
+  it("accepts meeting names up to 200 characters for create and update", () => {
+    const name = "a".repeat(MEETING_NAME_MAX_LENGTH);
+
+    assert.strictEqual(
+      meetingsInsertSchema.safeParse({ ...meeting, name }).success,
+      true
+    );
+    assert.strictEqual(
+      meetingsUpdateSchema.safeParse({
+        ...meeting,
+        id: "meeting-123",
+        name,
+      }).success,
+      true
+    );
+  });
+
+  it("rejects meeting names longer than 200 characters for create and update", () => {
+    const name = "a".repeat(MEETING_NAME_MAX_LENGTH + 1);
+
+    const insertResult = meetingsInsertSchema.safeParse({ ...meeting, name });
+    assert.strictEqual(insertResult.success, false);
+    assert.strictEqual(
+      insertResult.error.issues[0]?.message,
+      "Name must be 200 characters or fewer"
+    );
+
+    const updateResult = meetingsUpdateSchema.safeParse({
+      ...meeting,
+      id: "meeting-123",
+      name,
+    });
+    assert.strictEqual(updateResult.success, false);
+    assert.strictEqual(
+      updateResult.error.issues[0]?.message,
+      "Name must be 200 characters or fewer"
+    );
+  });
+});
 
 describe("meeting agenda validation", () => {
   const meeting = { name: "Planning meeting", agentId: "agent-123" };

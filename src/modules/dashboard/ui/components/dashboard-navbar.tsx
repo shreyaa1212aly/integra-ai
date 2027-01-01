@@ -7,6 +7,7 @@ import { useSidebar } from "@/components/ui/sidebar";
 import { Button } from "@/components/ui/button";
 
 import { DashboardCommand } from "./dashboard-command";
+import { RiskAlertsBell } from "@/modules/meetings/ui/components/risk-alerts-bell";
 
 export const DashboardNavbar = () => {
   const { state, toggleSidebar, isMobile } = useSidebar();
@@ -45,6 +46,9 @@ export const DashboardNavbar = () => {
             <span className="text-sm">&#8984;</span>k
           </kbd>
         </Button>
+        <div className="ml-auto flex items-center gap-x-2">
+          <RiskAlertsBell />
+        </div>
       </nav>
     </>
   );

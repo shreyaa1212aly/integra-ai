@@ -3,13 +3,16 @@ import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { slackIntegrations } from "@/db/schema";
 import { inngest } from "@/inngest/client";
-import { getSlackEncryptionSecret } from "@/modules/notifications/server/slack-crypto";
-import { createDrizzleSlackDeliveryStore } from "@/modules/notifications/server/slack-dispatch";
+import { getSlackEncryptionSecrets } from "@/modules/notifications/server/slack-crypto";
+import {
+  createDrizzleSlackDeliveryStore,
+  hydrateSlackDispatchEventFromDb,
+} from "@/modules/notifications/server/slack-dispatch";
 import {
   dispatchSlackToDestination,
   type SlackDestinationRecord,
 } from "@/modules/notifications/server/slack-dispatch-core";
-import type { SlackDispatchEventInput } from "@/modules/notifications/types";
+import type { SlackInngestEventData } from "@/modules/notifications/types";
 
 export const slackNotificationDispatch = inngest.createFunction(
   {
@@ -18,19 +21,22 @@ export const slackNotificationDispatch = inngest.createFunction(
   },
   { event: "notifications/slack.dispatch" },
   async ({ event, step, attempt }) => {
-    const payload = event.data as SlackDispatchEventInput;
+    const eventRef = event.data as SlackInngestEventData;
     const store = createDrizzleSlackDeliveryStore();
-    const encryptionSecret = getSlackEncryptionSecret();
+    const encryptionSecrets = getSlackEncryptionSecrets();
 
     const destinations = await step.run(
       "load-slack-destinations",
       async () => {
         const rows = await db
-          .select()
+          .select({
+            id: slackIntegrations.id,
+            enabledEvents: slackIntegrations.enabledEvents,
+          })
           .from(slackIntegrations)
           .where(
             and(
-              eq(slackIntegrations.userId, payload.userId),
+              eq(slackIntegrations.userId, eventRef.userId),
               eq(slackIntegrations.status, "active")
             )
           );
@@ -39,7 +45,7 @@ export const slackNotificationDispatch = inngest.createFunction(
           .filter(
             (row) =>
               Array.isArray(row.enabledEvents) &&
-              row.enabledEvents.includes(payload.eventType)
+              row.enabledEvents.includes(eventRef.eventType)
           )
           .map((row) => row.id);
       }
@@ -58,11 +64,19 @@ export const slackNotificationDispatch = inngest.createFunction(
             return { outcome: "revoked", retryable: false };
           }
 
+          // Hydrate meeting and task context server-side inside the delivery
+          // step so unredacted meeting titles, summaries, and tasks are never
+          // recorded in Inngest event history or step outputs.
+          const hydratedEvent = await hydrateSlackDispatchEventFromDb(eventRef);
+          if (!hydratedEvent) {
+            return { outcome: "skipped_missing_meeting", retryable: false };
+          }
+
           const result = await dispatchSlackToDestination({
             store,
             destination,
-            event: payload,
-            encryptionSecret,
+            event: hydratedEvent,
+            encryptionSecret: encryptionSecrets,
             allowRetryOnExistingFailure: attempt > 0,
           });
 
@@ -72,7 +86,10 @@ export const slackNotificationDispatch = inngest.createFunction(
             );
           }
 
-          return result;
+          return {
+            outcome: result.outcome,
+            retryable: result.retryable,
+          };
         }
       );
 
@@ -80,8 +97,8 @@ export const slackNotificationDispatch = inngest.createFunction(
     }
 
     return {
-      eventType: payload.eventType,
-      meetingId: payload.meetingId,
+      eventType: eventRef.eventType,
+      meetingId: eventRef.meetingId,
       dispatchedCount: results.length,
       results,
     };

@@ -1,16 +1,26 @@
 import { DEFAULT_PAGE } from "@/constants";
 
-export interface MeetingsFilterState {
+// Reject partial numbers such as "2.5" or "3abc" instead of truncating them.
+export function parsePage(value: string): number {
+  if (!/^\d+$/.test(value)) return DEFAULT_PAGE;
+  const page = Number(value);
+  return Number.isSafeInteger(page) && page >= 1 ? page : DEFAULT_PAGE;
+}
+
+export interface MeetingsFilterState<TStatus extends string = string> {
   search: string;
   page: number;
-  status: string | null;
+  status: TStatus | null;
   agentId: string;
   from: string;
   to: string;
 }
 
-export const hasActiveMeetingsFilters = (
-  filters: Pick<MeetingsFilterState, "search" | "status" | "agentId" | "from" | "to">
+export const hasActiveMeetingsFilters = <TStatus extends string = string>(
+  filters: Pick<
+    MeetingsFilterState<TStatus>,
+    "search" | "status" | "agentId" | "from" | "to"
+  >
 ): boolean =>
   Boolean(
     filters.search ||
@@ -36,7 +46,9 @@ export const isReversedDateRange = (
   return new Date(from).getTime() > new Date(to).getTime();
 };
 
-export const getResetMeetingsFilters = (): Partial<MeetingsFilterState> => ({
+export const getResetMeetingsFilters = <
+  TStatus extends string = string,
+>(): Partial<MeetingsFilterState<TStatus>> => ({
   search: "",
   status: null,
   agentId: "",
@@ -45,13 +57,24 @@ export const getResetMeetingsFilters = (): Partial<MeetingsFilterState> => ({
   page: DEFAULT_PAGE,
 });
 
-export const resolveMeetingsFilterUpdate = (
-  oldState: MeetingsFilterState,
+export type MeetingsFilterUpdate<TStatus extends string = string> = {
+  search?: string | null;
+  page?: number | null;
+  status?: TStatus | null;
+  agentId?: string | null;
+  from?: string | null;
+  to?: string | null;
+};
+
+export const resolveMeetingsFilterUpdate = <TStatus extends string = string>(
+  oldState: MeetingsFilterState<TStatus>,
   update:
-    | Partial<MeetingsFilterState>
+    | MeetingsFilterUpdate<TStatus>
     | null
-    | ((old: MeetingsFilterState) => Partial<MeetingsFilterState> | null)
-): Partial<MeetingsFilterState> | null => {
+    | ((
+        old: MeetingsFilterState<TStatus>
+      ) => MeetingsFilterUpdate<TStatus> | null)
+): MeetingsFilterUpdate<TStatus> | null => {
   const resolved = typeof update === "function" ? update(oldState) : update;
   if (!resolved) return resolved;
 

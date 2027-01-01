@@ -7,8 +7,11 @@ import {
   MoreVerticalIcon,
   LinkIcon,
   CalendarDaysIcon,
+  DownloadIcon,
+  ShieldAlertIcon,
 } from "lucide-react";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { copyMeetingCallLink } from "../../utils/copy-meeting-link";
 import { downloadMeetingIcs } from "../../utils/download-meeting-ics";
@@ -34,8 +37,11 @@ interface Props {
   meetingName: string;
   agenda: string | null;
   scheduledAt: Date | null;
+  legalHold?: boolean;
   onEdit: () => void;
   onRemove: () => void;
+  onToggleLegalHold?: () => void;
+  onExport?: (format: "json" | "markdown") => void;
 }
 
 export const MeetingIdViewHeader = ({
@@ -43,8 +49,11 @@ export const MeetingIdViewHeader = ({
   meetingName,
   agenda,
   scheduledAt,
+  legalHold = false,
   onEdit,
   onRemove,
+  onToggleLegalHold,
+  onExport,
 }: Props) => {
   const [isCopying, setIsCopying] = useState(false);
 
@@ -84,6 +93,12 @@ export const MeetingIdViewHeader = ({
             className="items-start"
           />
         )}
+        {legalHold && (
+          <Badge variant="secondary" className="gap-1">
+            <ShieldAlertIcon className="size-3.5" />
+            Legal hold
+          </Badge>
+        )}
       </div>
       {/* Without modal={false}, the dialog that this dropdown opens cause the website to get unclickable */}
       <DropdownMenu modal={false}>
@@ -117,8 +132,33 @@ export const MeetingIdViewHeader = ({
             <DropdownMenuItem onClick={onEdit} className="cursor-pointer">
                 <PencilIcon className="size-4 text-black" /> Edit
             </DropdownMenuItem>
+            {onExport && (
+              <>
+                <DropdownMenuItem
+                  onClick={() => onExport("json")}
+                  className="cursor-pointer"
+                >
+                  <DownloadIcon className="size-4 text-black" /> Export JSON
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onClick={() => onExport("markdown")}
+                  className="cursor-pointer"
+                >
+                  <DownloadIcon className="size-4 text-black" /> Export Markdown
+                </DropdownMenuItem>
+              </>
+            )}
+            {onToggleLegalHold && (
+              <DropdownMenuItem
+                onClick={onToggleLegalHold}
+                className="cursor-pointer"
+              >
+                <ShieldAlertIcon className="size-4 text-black" />
+                {legalHold ? "Release Legal Hold" : "Place Legal Hold"}
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem onClick={onRemove} className="cursor-pointer">
-                <TrashIcon className="size-4 text-black" /> Delete
+                <TrashIcon className="size-4 text-black" /> Delete / Redact
             </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>

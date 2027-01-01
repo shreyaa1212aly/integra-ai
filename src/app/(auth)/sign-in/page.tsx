@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 
 import { auth } from "@/lib/auth";
+import { getOAuthProviderConfiguration } from "@/lib/oauth-providers";
 import { SignInView } from "@/modules/auth/ui/views/sign-in-view";
 
 const Page = async () => {
@@ -12,7 +13,8 @@ const Page = async () => {
   if (!!session) {
     redirect("/");
   }
-  return <SignInView />;
+  const { availableProviders } = getOAuthProviderConfiguration(process.env);
+  return <SignInView availableProviders={availableProviders} />;
 };
 
 export default Page;

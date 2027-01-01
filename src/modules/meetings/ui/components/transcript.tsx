@@ -1,8 +1,15 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, RefreshCw, SearchIcon, XCircleIcon } from "lucide-react";
+import {
+  DownloadIcon,
+  Loader2,
+  RefreshCw,
+  SearchIcon,
+  XCircleIcon,
+} from "lucide-react";
 import Highlighter from "react-highlight-words";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 
 import { useTRPC } from "@/trpc/client";
 import { Input } from "@/components/ui/input";
@@ -19,6 +26,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarImage } from "@/components/ui/avatar";
 import { generateAvatarUri } from "@/lib/avatar";
 import { formatTranscriptTimestamp } from "./format-transcript-timestamp";
+import { triggerSignedDownload } from "./media-access-panel";
 
 const ALL_SPEAKERS = "all";
 const UNKNOWN_SPEAKER = "unknown";
@@ -30,26 +38,68 @@ interface Props {
   meetingId: string;
   currentTimeMs?: number | null;
   onTimestampClick?: (timestampMs: number) => void;
+  hasTranscript?: boolean;
+  pendingSearchFocus?: boolean;
+  onSearchFocused?: () => void;
+  shortcutsDisabled?: boolean;
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(
+    target.closest(
+      "[contenteditable='true'], [role='combobox'], [role='listbox']"
+    )
+  );
 }
 
 export const Transcript = ({
   meetingId,
   currentTimeMs = null,
   onTimestampClick,
+  hasTranscript,
+  pendingSearchFocus = false,
+  onSearchFocused,
+  shortcutsDisabled = false,
 }: Props) => {
   const trpc = useTRPC();
+  const queryClient = useQueryClient();
 
   const { data, error, isPending, isError, refetch, isRefetching } =
     useQuery(
       trpc.meetings.getTranscript.queryOptions({ id: meetingId })
     );
-  // Asking again cannot help here, so this error has no Retry button.
+  const downloadTranscript = useMutation(
+    trpc.meetings.requestMediaAccess.mutationOptions({
+      onSuccess: (result) => {
+        triggerSignedDownload(result.url);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId })
+        );
+      },
+      onError: (err) => {
+        toast.error(err.message);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId })
+        );
+      },
+    })
+  );
+  // Asking again cannot help for size or policy errors, so hide Retry.
   const isTooLarge = error?.data?.code === "PAYLOAD_TOO_LARGE";
+  const isPolicyDenied = error?.data?.code === "FORBIDDEN";
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSpeakerId, setSelectedSpeakerId] = useState(ALL_SPEAKERS);
   const [autoScrollEnabled, setAutoScrollEnabled] = useState(true);
+  const [focusedSegmentPos, setFocusedSegmentPos] = useState<number>(-1);
+  const [segmentAnnouncement, setSegmentAnnouncement] = useState("");
   const activeSegmentRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const segmentRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const normalizedSearchQuery = searchQuery.trim().toLowerCase();
 
   const speakerOptions = useMemo(() => {
@@ -161,22 +211,83 @@ export const Transcript = ({
     });
   }, [activeSegmentIndex, activeSegmentMatchesFilters, autoScrollEnabled]);
 
+  useEffect(() => {
+    if (!pendingSearchFocus) return;
+    if (isPending) return;
+
+    if (isError || !data || data.length === 0) {
+      onSearchFocused?.();
+      return;
+    }
+
+    if (searchInputRef.current) {
+      searchInputRef.current.focus();
+      onSearchFocused?.();
+    }
+  }, [data, isError, isPending, onSearchFocused, pendingSearchFocus]);
+
+  useEffect(() => {
+    setFocusedSegmentPos(-1);
+  }, [normalizedSearchQuery, selectedSpeakerId]);
+
+  useEffect(() => {
+    if (shortcutsDisabled || isPending || isError || filteredData.length === 0) {
+      return;
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableElement(event.target)) return;
+
+      if (event.key !== "[" && event.key !== "]") return;
+
+      event.preventDefault();
+      const delta = event.key === "]" ? 1 : -1;
+      setFocusedSegmentPos((prev) => {
+        const nextPos =
+          prev < 0
+            ? delta > 0
+              ? 0
+              : filteredData.length - 1
+            : Math.min(filteredData.length - 1, Math.max(0, prev + delta));
+        const target = filteredData[nextPos];
+        if (target) {
+          const el = segmentRefs.current.get(target.index);
+          el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          el?.focus();
+          const ts = formatTranscriptTimestamp(target.item.start_ts);
+          setSegmentAnnouncement(
+            `Segment ${nextPos + 1} of ${filteredData.length}, ${target.item.user.name}${ts ? ` at ${ts}` : ""}`
+          );
+        }
+        return nextPos;
+      });
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [filteredData, isError, isPending, shortcutsDisabled]);
+
   return (
     <div className="bg-white rounded-lg border px-4 py-5 flex flex-col gap-y-4 w-full">
       <p className="text-sm font-medium">Transcript</p>
+      <span className="sr-only" aria-live="polite" aria-atomic="true">
+        {segmentAnnouncement}
+      </span>
 
       {!isPending && !isError && data?.length !== 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <div className="relative">
               <Input
-                placeholder="Search Transcript"
+                ref={searchInputRef}
+                placeholder="Search Transcript (/)"
                 aria-label="Search transcript"
                 className="pl-7 h-9 w-[240px]"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
-              <SearchIcon className="size-4 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
+              <SearchIcon className="size-4 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
             </div>
 
             <Select
@@ -199,7 +310,11 @@ export const Transcript = ({
               </SelectContent>
             </Select>
 
-            <span className="text-sm text-muted-foreground" aria-live="polite">
+            <span
+              className="text-sm text-muted-foreground"
+              aria-live="polite"
+              aria-atomic="true"
+            >
               {hasActiveFilters
                 ? `Showing ${filteredData.length} of ${data.length} segments`
                 : `${data.length} segments`}
@@ -219,16 +334,36 @@ export const Transcript = ({
             )}
           </div>
 
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            aria-pressed={autoScrollEnabled}
-            aria-label="Toggle auto-scroll with playback"
-            onClick={() => setAutoScrollEnabled((enabled) => !enabled)}
-          >
-            Auto-scroll with playback: {autoScrollEnabled ? "On" : "Off"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {(hasTranscript || (data && data.length > 0)) && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={downloadTranscript.isPending}
+                onClick={() =>
+                  downloadTranscript.mutate({
+                    meetingId,
+                    asset: "transcript",
+                    download: true,
+                  })
+                }
+              >
+                <DownloadIcon className="size-4" aria-hidden="true" />
+                Download Transcript
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-pressed={autoScrollEnabled}
+              aria-label="Toggle auto-scroll with playback"
+              onClick={() => setAutoScrollEnabled((enabled) => !enabled)}
+            >
+              Auto-scroll with playback: {autoScrollEnabled ? "On" : "Off"}
+            </Button>
+          </div>
         </div>
       )}
 
@@ -255,12 +390,12 @@ export const Transcript = ({
               className="flex flex-col items-start gap-3 rounded-md border p-4"
             >
               <p className="text-sm text-muted-foreground">
-                {isTooLarge
+                {isTooLarge || isPolicyDenied
                   ? error?.message
                   : "We couldn’t load this transcript. Please try again."}
               </p>
 
-              {!isTooLarge && (
+              {!isTooLarge && !isPolicyDenied && (
                 <Button
                   type="button"
                   variant="outline"
@@ -305,19 +440,33 @@ export const Transcript = ({
               </div>
             )}
 
-          {filteredData.map(({ item, index }) => {
+          {filteredData.map(({ item, index }, pos) => {
             const timestamp = formatTranscriptTimestamp(item.start_ts);
             const isActiveSegment = index === activeSegmentIndex;
+            const isKeyboardFocused = pos === focusedSegmentPos;
 
             return (
               <div
                 key={`${item.start_ts}-${index}`}
-                ref={isActiveSegment ? activeSegmentRef : null}
+                ref={(node) => {
+                  if (node) {
+                    segmentRefs.current.set(index, node);
+                  } else {
+                    segmentRefs.current.delete(index);
+                  }
+                  if (isActiveSegment) {
+                    activeSegmentRef.current = node;
+                  }
+                }}
+                tabIndex={-1}
                 aria-current={isActiveSegment ? "true" : undefined}
-                className={`flex flex-col gap-y-2 hover:bg-muted p-4 rounded-md border transition-colors ${
+                onFocus={() => setFocusedSegmentPos(pos)}
+                className={`flex flex-col gap-y-2 hover:bg-muted p-4 rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
                   isActiveSegment
                     ? "border-blue-500 bg-blue-50 ring-1 ring-blue-200"
-                    : ""
+                    : isKeyboardFocused
+                      ? "border-blue-300"
+                      : ""
                 }`}
               >
                 <div className="flex gap-x-2 items-center">

@@ -12,6 +12,7 @@ import Link from "next/link";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { authClient } from "@/lib/auth-client";
+import type { OAuthProvider } from "@/lib/oauth-providers";
 
 import { Card, CardContent } from "@/components/ui/card";
 import { Alert, AlertTitle } from "@/components/ui/alert";
@@ -30,7 +31,11 @@ const formSchema = z.object({
   password: z.string().min(1, { message: "Password is required" }),
 });
 
-export const SignInView = () => {
+interface SignInViewProps {
+  availableProviders: OAuthProvider[];
+}
+
+export const SignInView = ({ availableProviders }: SignInViewProps) => {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -130,23 +135,45 @@ export const SignInView = () => {
                 <Button disabled={pending} type="submit" className="w-full cursor-pointer">
                   Sign in
                 </Button>
-                <div className="after:border-border relative text-center text-sm after:absolute after:inset-0 after:top-1/2 after:z-0 after:flex after:items-center after:border-t">
-                  <span className="bg-card text-muted-foreground relative z-10 px-2">
-                    Or continue with
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-4">
-                  <Button disabled={pending} onClick={() => {
-                    onSocial("google")
-                  }} variant="outline" type="button" className="w-full cursor-pointer">
-                    <FaGoogle /> Google
-                  </Button>
-                  <Button disabled={pending} onClick={() => {
-                    onSocial("github")
-                  }} variant="outline" type="button" className="w-full cursor-pointer">
-                    <FaGithub /> GitHub
-                  </Button>
-                </div>
+                {availableProviders.length > 0 && (
+                  <>
+                    <div className="after:border-border relative text-center text-sm after:absolute after:inset-0 after:top-1/2 after:z-0 after:flex after:items-center after:border-t">
+                      <span className="bg-card text-muted-foreground relative z-10 px-2">
+                        Or continue with
+                      </span>
+                    </div>
+                    <div
+                      className={
+                        availableProviders.length === 1
+                          ? "grid grid-cols-1 gap-4"
+                          : "grid grid-cols-2 gap-4"
+                      }
+                    >
+                      {availableProviders.includes("google") && (
+                        <Button
+                          disabled={pending}
+                          onClick={() => onSocial("google")}
+                          variant="outline"
+                          type="button"
+                          className="w-full cursor-pointer"
+                        >
+                          <FaGoogle /> Google
+                        </Button>
+                      )}
+                      {availableProviders.includes("github") && (
+                        <Button
+                          disabled={pending}
+                          onClick={() => onSocial("github")}
+                          variant="outline"
+                          type="button"
+                          className="w-full cursor-pointer"
+                        >
+                          <FaGithub /> GitHub
+                        </Button>
+                      )}
+                    </div>
+                  </>
+                )}
                 <div className="text-center text-sm">
                   Don&apos;t have an account?{" "}
                   <Link href="/sign-up" className="underline underline-offset-4">

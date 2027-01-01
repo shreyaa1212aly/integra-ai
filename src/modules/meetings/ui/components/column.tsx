@@ -14,6 +14,7 @@ import {
 
 import { cn, formatDuration } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
 import { GeneratedAvatar } from "@/components/generated-avatar";
 
 import { MeetingGetMany } from "../../types";
@@ -36,6 +37,40 @@ const statusColorMap = {
 };
 
 export const columns: ColumnDef<MeetingGetMany[number]>[] = [
+  {
+    id: "select",
+    header: ({ table }) => (
+      <div
+        className="flex items-center"
+        data-row-selection
+        onClick={(e) => e.stopPropagation()}
+      >
+        <Checkbox
+          checked={
+            table.getIsAllPageRowsSelected() ||
+            (table.getIsSomePageRowsSelected() && "indeterminate")
+          }
+          onCheckedChange={(value) => table.toggleAllPageRowsSelected(!!value)}
+          aria-label="Select all meetings on this page"
+        />
+      </div>
+    ),
+    cell: ({ row }) => (
+      <div
+        className="flex items-center"
+        data-row-selection
+        onClick={(e) => e.stopPropagation()}
+      >
+        <Checkbox
+          checked={row.getIsSelected()}
+          onCheckedChange={(value) => row.toggleSelected(!!value)}
+          aria-label={`Select meeting ${row.original.name}`}
+        />
+      </div>
+    ),
+    enableSorting: false,
+    enableHiding: false,
+  },
   {
     accessorKey: "name",
     header: "Meeting Name",

@@ -12,12 +12,14 @@ import Link from "next/link";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { authClient } from "@/lib/auth-client";
+import type { OAuthProvider } from "@/lib/oauth-providers";
 
 import { Card, CardContent } from "@/components/ui/card";
 import { Alert, AlertTitle } from "@/components/ui/alert";
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -25,19 +27,27 @@ import {
 } from "@/components/ui/form";
 import { useForm } from "react-hook-form";
 
+const passwordSchema = z.string().min(10, {
+  message: "Password must be at least 10 characters",
+});
+
 const formSchema = z
   .object({
     name: z.string().min(1, { message: "Name is required" }),
     email: z.string().email(),
-    password: z.string().min(1, { message: "Password is required" }),
-    confirmPassword: z.string().min(1, { message: "Password is required" }),
+    password: passwordSchema,
+    confirmPassword: passwordSchema,
   })
   .refine((data) => data.password === data.confirmPassword, {
-    message: "Password's don't match",
+    message: "Passwords don't match",
     path: ["confirmPassword"],
   });
 
-export const SignUpView = () => {
+interface SignUpViewProps {
+  availableProviders: OAuthProvider[];
+}
+
+export const SignUpView = ({ availableProviders }: SignUpViewProps) => {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -148,6 +158,7 @@ export const SignUpView = () => {
                         <FormControl>
                           <Input type="password" placeholder="********" {...field} />
                         </FormControl>
+                        <FormDescription>Use at least 10 characters.</FormDescription>
                         <FormMessage />
                       </FormItem>
                     )}
@@ -177,27 +188,45 @@ export const SignUpView = () => {
                 <Button disabled={pending} type="submit" className="w-full cursor-pointer">
                   Sign up
                 </Button>
-                <div className="after:border-border relative text-center text-sm after:absolute after:inset-0 after:top-1/2 after:z-0 after:flex after:items-center after:border-t">
-                  <span className="bg-card text-muted-foreground relative z-10 px-2">
-                    Or continue with
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-4">
-                  <Button disabled={pending}
-                    onClick={() => {
-                      onSocial("google");
-                    }} variant="outline" type="button" className="w-full cursor-pointer"
-                  >
-                    <FaGoogle /> Google
-                  </Button>
-                  <Button disabled={pending}
-                    onClick={() => {
-                      onSocial("github");
-                    }} variant="outline" type="button" className="w-full cursor-pointer"
-                  >
-                    <FaGithub /> GitHub
-                  </Button>
-                </div>
+                {availableProviders.length > 0 && (
+                  <>
+                    <div className="after:border-border relative text-center text-sm after:absolute after:inset-0 after:top-1/2 after:z-0 after:flex after:items-center after:border-t">
+                      <span className="bg-card text-muted-foreground relative z-10 px-2">
+                        Or continue with
+                      </span>
+                    </div>
+                    <div
+                      className={
+                        availableProviders.length === 1
+                          ? "grid grid-cols-1 gap-4"
+                          : "grid grid-cols-2 gap-4"
+                      }
+                    >
+                      {availableProviders.includes("google") && (
+                        <Button
+                          disabled={pending}
+                          onClick={() => onSocial("google")}
+                          variant="outline"
+                          type="button"
+                          className="w-full cursor-pointer"
+                        >
+                          <FaGoogle /> Google
+                        </Button>
+                      )}
+                      {availableProviders.includes("github") && (
+                        <Button
+                          disabled={pending}
+                          onClick={() => onSocial("github")}
+                          variant="outline"
+                          type="button"
+                          className="w-full cursor-pointer"
+                        >
+                          <FaGithub /> GitHub
+                        </Button>
+                      )}
+                    </div>
+                  </>
+                )}
                 <div className="text-center text-sm">
                   Already have an account?{" "}
                   <Link href="/sign-in" className="underline underline-offset-4">

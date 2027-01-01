@@ -104,9 +104,9 @@ Use your own Neon URL instead of the example. These commands apply the Drizzle s
 
 ### Optional OAuth Variables
 
-OAuth is optional if you use the application's email-and-password sign-in instead.
+OAuth is optional. For email/password-only local development, leave all OAuth variables unset—the social sign-in buttons are hidden automatically on `/sign-in` and `/sign-up`.
 
-To enable either social sign-in provider, configure both variables for that provider in `src/lib/auth.ts`.
+Google and GitHub OAuth providers are enabled **conditionally** via `getOAuthProviderConfiguration` in `src/lib/oauth-providers.ts` (used by `src/lib/auth.ts` and the `/sign-in` and `/sign-up` pages). Values are trimmed, and a provider is enabled and shown in the UI only when both its client ID and client secret are set. If only one variable is set for a provider, an `[auth]` warning is logged when `src/lib/auth.ts` loads, and that provider remains disabled.
 
 | Variable | Requirement and purpose | Where to get it / expected value |
 |---|---|---|
@@ -165,6 +165,26 @@ The project uses npm and declares React 19. Install dependencies using the peer-
 npm install --legacy-peer-deps
 ```
 
+### Run Tests
+
+The TypeScript unit tests use Node's built-in test runner with the repository's
+`tsx` development dependency. Use Node.js 22.22.0 or newer. After installing
+dependencies, run the full maintained `*.test.ts` suite with:
+
+```bash
+npm test
+```
+
+To run an individual supported suite:
+
+```bash
+npm run test:call-duration
+npm run test:decision-items
+```
+
+These commands run only their respective focused test files; `npm test` runs
+all matching TypeScript test files under `src/**/__tests__`.
+
 ### Start the Next.js Application
 
 Start the local development server:
@@ -181,10 +201,18 @@ The application normally runs at:
 
 For local Stream webhook testing, ngrok is required because Stream must send requests to a publicly reachable HTTPS URL. It cannot directly reach your local `localhost` address.
 
-With the application running on port `3000`, start a tunnel in another terminal:
+To use a static domain assigned to your ngrok account, set the hostname in `.env.local`:
+
+```dotenv
+NGROK_DOMAIN=your-domain.ngrok-free.app
+```
+
+Leave it blank to let ngrok choose the forwarding URL. A shell variable takes precedence over `.env.local`, which takes precedence over `.env`.
+
+With the application running on port `3000`, start the tunnel in another terminal:
 
 ```bash
-ngrok http 3000
+npm run dev:webhook
 ```
 
 Copy ngrok's HTTPS forwarding URL and configure the Stream Dashboard endpoint as:
@@ -194,16 +222,6 @@ https://<ngrok-domain>/api/webhook
 ```
 
 The tunnel URL may change when restarted, so update the dashboard endpoint when necessary.
-
-Alternatively, use the repository's configured webhook script:
-
-```bash
-npm run dev:webhook
-```
-
-This script starts ngrok on port `3000` using the static domain configured in `package.json`. Configure your own ngrok static domain in that script before using it.
-
-The webhook script only starts the ngrok tunnel. It does not start the Next.js application.
 
 See [Stream Webhook & Local Tunneling Setup](CONTRIBUTING.md#stream-webhook--local-tunneling-setup) for prerequisites, supported events, security details, and troubleshooting.
 
@@ -224,17 +242,32 @@ See [Inngest Background Event Processing and Summarizer Workflow](docs/inngest-w
 
 ### Database Setup
 
-Set `DATABASE_URL` to your Neon PostgreSQL connection string in `.env.local` for the application.
+Integra.AI uses [Drizzle ORM](https://orm.drizzle.team/) with Neon
+PostgreSQL. The schema is defined in
+[`src/db/schema.ts`](src/db/schema.ts), and
+[`drizzle.config.ts`](drizzle.config.ts) configures the Drizzle Kit CLI.
+For table definitions, relationships, cascade behavior, and safe schema
+workflows, see [Database Architecture & Drizzle ORM in CONTRIBUTING.md](CONTRIBUTING.md#database-architecture--drizzle-orm).
+
+Set `DATABASE_URL` to your Neon PostgreSQL connection string in `.env.local`
+for the application.
 
 Use the URL supplied by Neon, including its SSL configuration. The template uses `sslmode=require`.
 
 The application uses the Neon HTTP driver and does not configure a `pg.Pool` or application-level pool size.
 
-Run the following command with `DATABASE_URL` available in the shell to apply the Drizzle schema:
+With `DATABASE_URL` available to Drizzle Kit, run these existing database
+commands:
 
 ```bash
 npm run db:push
+npm run db:studio
 ```
+
+`db:push` synchronizes the schema with the database selected by
+`DATABASE_URL`; `db:studio` opens Drizzle Studio to inspect its records. See
+[Drizzle CLI Environment Configuration](#drizzle-cli-environment-configuration)
+for how to provide the URL to CLI commands.
 
 ### Start and Verify the Application
 
@@ -254,10 +287,10 @@ npm run dev
 | `npm run lint` | Runs the configured lint command. |
 | `npm run db:push` | Applies the Drizzle schema to the database. |
 | `npm run db:studio` | Opens Drizzle Studio. |
-| `npm run dev:webhook` | Starts the configured ngrok tunnel. |
+| `npm run dev:webhook` | Starts ngrok on port 3000 using `NGROK_DOMAIN` if set. |
+| `npm test` | Runs all maintained TypeScript test files under `src/**/__tests__`. |
 | `npm run test:call-duration` | Runs the call-duration tests. |
-
-For `dev:webhook` to work, configure your own ngrok static domain in the `dev:webhook` script in `package.json`.
+| `npm run test:decision-items` | Runs the meeting decision-items tests. |
 
 ## 🧠 How It Works
 
@@ -272,12 +305,17 @@ For `dev:webhook` to work, configure your own ngrok static domain in the `dev:we
 - [Home dashboard analytics](docs/dashboard-analytics.md) covers meeting metrics, PostgreSQL aggregations, and Recharts visualizations.
 - **Stream Integration Guide:** [Stream Video and Chat SDK Integration](docs/stream-integration.md) — credentials, tokens, providers, webhooks, and local setup.
 - **Inngest Workflows:** [Inngest Background Event Processing and Summarizer Workflow](docs/inngest-workflows.md) — client setup, `meetings/processing` workflow steps, failure handling, manual retries, and local event simulation.
+- **Risk and Blocker Detection:** [Meeting Risk & Blocker Detection and Alert Preferences](docs/risk-and-blocker-detection.md) — categories, conservative severity caps, transcript evidence verification, deduplication keys, alert preferences, and failure isolation.
+- **Email Notifications:** [Email Notification Preferences, Digests, and Reminders](docs/email-notifications.md) — opt-in settings, email transport, notification workflows, and secure unsubscribe handling.
+- **Media Access Policies:** [Signed Recording & Transcript Access Policies](docs/media-access-policies.md) — per-meeting policies, HMAC signing & rotation, `hasRecording`/`hasTranscript` redaction, proxy route headers, and troubleshooting.
 - **App Router and Hydration:** [Next.js App Router Routes and RSC Hydration](docs/app-router-and-hydration.md) — route map, layout hierarchy, and server/client query hydration patterns.
 - **Transcript and Playback:** [Transcript and Recording Playback](docs/transcript-and-playback.md) — transcript retrieval, timestamp formatting, speaker filtering, and playback synchronization.
 - **Architecture Guide:** [Project Architecture and Module Layout](docs/architecture.md).
 - **Authentication Guide:** [Better Auth Authentication and Sessions](docs/authentication.md) — configuration, client flows, protected tRPC procedures, sessions, and local setup.
 - **Live-agent details:** [Live AI Agent and OpenAI Realtime Architecture](CONTRIBUTING.md#live-ai-agent-and-openai-realtime-architecture).
 - **tRPC API Reference:** [tRPC API Reference](docs/trpc-api-reference.md).
+- **Outbound Webhooks:** [Outbound Webhook Subscriptions, Payloads, and Signature Verification](docs/outbound-webhooks.md) — subscription setup, lifecycle event payloads, delivery headers, HMAC-SHA256 verification, retries, and security.
+- **Bulk Actions & Speaker Analytics:** [Bulk Meeting Actions and Speaker Talk-Time Analytics](docs/bulk-actions-and-speaker-analytics.md) — `MAX_BULK_MEETING_IDS`, `getSelectionResetKey`, `confirmPermanentDelete`, `requestManualMeetingDeletion` routing, `meetings.getSpeakerAnalytics` API, and media access audit invariants.
 
 ## 🛠️ Troubleshooting
 
