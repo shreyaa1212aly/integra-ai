@@ -11,6 +11,7 @@ import {
 } from "../utils/compliance-redaction";
 
 export type { ComplianceReportFormat };
+export const MAX_HOLD_SNAPSHOT_ROWS = 500;
 export {
   formatComplianceExportError,
   GENERIC_COMPLIANCE_EXPORT_ERROR,
@@ -151,6 +152,7 @@ export interface ComplianceReportInput {
   auditEventsTotal?: number;
   auditLogs: readonly ComplianceAuditLogInput[];
   holdSnapshotAudits?: readonly ComplianceAuditLogInput[];
+  holdReasonSnapshotsTotal?: number;
   now?: Date;
   auditLimit?: number;
 }
@@ -229,6 +231,8 @@ export interface ComplianceReportPayload {
     auditEventsTotal: number;
     auditEventsIncluded: number;
     holdReasonSnapshots: number;
+    holdReasonSnapshotsIncluded: number;
+    holdReasonSnapshotsTruncated: boolean;
   };
   heldMeetings: ComplianceHeldMeetingItem[];
   holdReasonSnapshots: ComplianceHoldSnapshotItem[];
@@ -305,7 +309,13 @@ export function buildComplianceReport(
   );
   const scopedHoldSnapshotAudits = (
     input.holdSnapshotAudits ?? input.auditLogs
-  ).filter((a) => isOwnedByUser(a.userId, input.userId));
+  ).filter(
+    (audit) =>
+      isOwnedByUser(audit.userId, input.userId) &&
+      (audit.action.startsWith("legal_hold") ||
+        (audit.details &&
+          ("legalHoldReason" in audit.details || "legalHold" in audit.details)))
+  );
 
   const sortAuditsDesc = (audits: readonly ComplianceAuditLogInput[]) =>
     [...audits].sort((a, b) => {
@@ -320,13 +330,7 @@ export function buildComplianceReport(
   const holdSnapshots: ComplianceHoldSnapshotItem[] = [];
   const snapshotsByMeeting = new Map<string, string[]>();
 
-  for (const audit of sortedHoldAudits) {
-    const isHoldAction =
-      audit.action.startsWith("legal_hold") ||
-      (audit.details &&
-        ("legalHoldReason" in audit.details || "legalHold" in audit.details));
-    if (!isHoldAction) continue;
-
+  for (const audit of sortedHoldAudits.slice(0, MAX_HOLD_SNAPSHOT_ROWS)) {
     const redactedDetails = isPlainObject(audit.details)
       ? (redactComplianceData(audit.details) as Record<string, unknown>)
       : null;
@@ -519,13 +523,20 @@ export function buildComplianceReport(
     input.auditEventsTotal ?? sortedAudits.length
   );
 
+  const holdReasonSnapshotsTotal = Math.max(
+    sortedHoldAudits.length,
+    input.holdReasonSnapshotsTotal ?? 0
+  );
+
   const countsSummary: ComplianceReportPayload["counts"] = {
     heldMeetings: heldMeetings.length,
     deletions,
     exports: exportsSummary,
     auditEventsTotal,
     auditEventsIncluded: recentAuditEvents.length,
-    holdReasonSnapshots: holdSnapshots.length,
+    holdReasonSnapshots: holdReasonSnapshotsTotal,
+    holdReasonSnapshotsIncluded: holdSnapshots.length,
+    holdReasonSnapshotsTruncated: holdReasonSnapshotsTotal > holdSnapshots.length,
   };
 
   const reportHash = computeSha256Hash({
@@ -625,6 +636,12 @@ export function formatComplianceReportMarkdown(
   }
 
   lines.push("## Snapshotted Legal-Hold Reasons", "");
+  if (report.counts.holdReasonSnapshotsTruncated) {
+    lines.push(
+      `Showing the ${report.counts.holdReasonSnapshotsIncluded} most recent of ${report.counts.holdReasonSnapshots} legal-hold snapshots. Older snapshots were omitted.`,
+      ""
+    );
+  }
   if (report.holdReasonSnapshots.length === 0) {
     lines.push("No legal-hold snapshot events recorded.", "");
   } else {

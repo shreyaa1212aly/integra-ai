@@ -61,6 +61,11 @@ export interface SlackInngestEventData {
   lifecycleKey?: string | null;
 }
 
+export interface SlackDeliverDestinationEventData {
+  deliveryId: string;
+  userId: string;
+}
+
 export interface SlackDispatchEventInput {
   eventType: SlackNotificationEventType;
   userId: string;

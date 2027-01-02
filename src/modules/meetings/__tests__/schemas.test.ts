@@ -2,7 +2,10 @@ import { describe, it } from "node:test";
 import assert from "node:assert";
 
 import {
+  MEETING_NOTE_CONTENT_MAX_LENGTH,
   MEETING_NAME_MAX_LENGTH,
+  meetingNoteCreateSchema,
+  meetingNoteUpdateSchema,
   meetingsInsertSchema,
   meetingsUpdateSchema,
 } from "../schemas";
@@ -157,6 +160,54 @@ describe("meeting scheduled time validation", () => {
       meetingsInsertSchema.safeParse({
         ...meeting,
         scheduledAt: "0000-01-01T23:45:00.000Z",
+      }).success,
+      false
+    );
+  });
+});
+
+describe("meeting note validation", () => {
+  it("trims and accepts non-empty note content up to 2,000 characters", () => {
+    const content = "  Great architecture analogy  ";
+    const create = meetingNoteCreateSchema.parse({
+      meetingId: "meeting-123",
+      timestampMs: 252000,
+      content,
+    });
+    const update = meetingNoteUpdateSchema.parse({
+      id: "note-123",
+      meetingId: "meeting-123",
+      content: "a".repeat(MEETING_NOTE_CONTENT_MAX_LENGTH),
+    });
+
+    assert.strictEqual(create.content, "Great architecture analogy");
+    assert.strictEqual(update.content.length, MEETING_NOTE_CONTENT_MAX_LENGTH);
+  });
+
+  it("rejects empty and overlong note content", () => {
+    assert.strictEqual(
+      meetingNoteCreateSchema.safeParse({
+        meetingId: "meeting-123",
+        content: "   ",
+      }).success,
+      false
+    );
+    assert.strictEqual(
+      meetingNoteUpdateSchema.safeParse({
+        id: "note-123",
+        meetingId: "meeting-123",
+        content: "a".repeat(MEETING_NOTE_CONTENT_MAX_LENGTH + 1),
+      }).success,
+      false
+    );
+  });
+
+  it("rejects negative timestamps", () => {
+    assert.strictEqual(
+      meetingNoteCreateSchema.safeParse({
+        meetingId: "meeting-123",
+        timestampMs: -1,
+        content: "A note",
       }).success,
       false
     );

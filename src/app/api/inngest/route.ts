@@ -11,7 +11,11 @@ import {
   upcomingMeetingReminders,
   recurringMeetingInstanceGenerator,
 } from "@/inngest/functions";
-import { slackNotificationDispatch } from "@/inngest/slack-notifications";
+import {
+  recoverStaleSlack,
+  slackDeliverDestination,
+  slackNotificationDispatch,
+} from "@/inngest/slack-notifications";
 
 export const { GET, POST, PUT } = serve({
   client: inngest,
@@ -25,6 +29,8 @@ export const { GET, POST, PUT } = serve({
     upcomingMeetingReminders,
     failStuckProcessingMeetings,
     recurringMeetingInstanceGenerator,
+    slackDeliverDestination,
     slackNotificationDispatch,
+    recoverStaleSlack,
   ],
 });

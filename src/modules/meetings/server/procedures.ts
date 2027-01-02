@@ -25,6 +25,7 @@ import {
   meetingAccessPolicies,
   meetingDecisionItems,
   meetingMediaAccessLogs,
+  meetingNotes,
   meetingRiskAlerts,
   meetingRisks,
   meetings,
@@ -45,6 +46,10 @@ import { MeetingStatus, StreamTranscriptItem } from "../types";
 import {
   bulkCancelMeetingsSchema,
   bulkDeleteMeetingsSchema,
+  meetingNoteCreateSchema,
+  meetingNoteDeleteSchema,
+  meetingNotesQuerySchema,
+  meetingNoteUpdateSchema,
   meetingsGetManySchema,
   meetingsInsertSchema,
   meetingsUpdateSchema,
@@ -233,7 +238,12 @@ export const meetingsRouter = createTRPCRouter({
       const recurrenceDay = Number(localParts.find((part) => part.type === "day")?.value);
       const [series] = await db.insert(meetingSeries).values({ userId: ctx.auth.user.id, agentId: input.agentId, name: input.name, agenda: input.agenda ?? null, recurrence: input.recurrence, recurrenceDay, startsAt: new Date(input.scheduledAt), timezone: input.timezone, endsAt: input.recurrenceEndsAt ? new Date(input.recurrenceEndsAt) : null }).returning();
       const initialKey = new Date(input.scheduledAt).toISOString();
-      await provisionMeeting({ id: `${series.id}:${initialKey}`, userId: ctx.auth.user.id, agentId: input.agentId, name: input.name, agenda: input.agenda, scheduledAt: new Date(input.scheduledAt), seriesId: series.id, occurrenceKey: initialKey, originalOccurrenceKey: initialKey });
+      const initialMeeting = await provisionMeeting({ id: `${series.id}:${initialKey}`, userId: ctx.auth.user.id, agentId: input.agentId, name: input.name, agenda: input.agenda, scheduledAt: new Date(input.scheduledAt), seriesId: series.id, occurrenceKey: initialKey, originalOccurrenceKey: initialKey });
+      await emitSlackLifecycleNotification({
+        eventType: "meeting.created",
+        userId: ctx.auth.user.id,
+        meetingId: initialMeeting.id,
+      });
       return series;
     }),
   getSeries: protectedProcedure.input(z.object({ id: z.string().min(1) })).query(async ({ ctx, input }) => {
@@ -276,6 +286,11 @@ export const meetingsRouter = createTRPCRouter({
   cancelOccurrence: protectedProcedure.input(z.object({ id: z.string().min(1) })).mutation(async ({ ctx, input }) => {
     const [meeting] = await db.update(meetings).set({ status: "cancelled", occurrenceModified: true, updatedAt: new Date() }).where(and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id), eq(meetings.status, "upcoming"))).returning();
     if (!meeting) throw new TRPCError({ code: "NOT_FOUND", message: "Upcoming occurrence not found" });
+    await emitSlackLifecycleNotification({
+      eventType: "meeting.cancelled",
+      userId: ctx.auth.user.id,
+      meetingId: meeting.id,
+    });
     return meeting;
   }),
   updateOccurrence: protectedProcedure.input(meetingsUpdateSchema).mutation(async ({ ctx, input }) => {
@@ -285,6 +300,154 @@ export const meetingsRouter = createTRPCRouter({
     if (!meeting) throw new TRPCError({ code: "NOT_FOUND", message: "Upcoming occurrence not found" });
     return meeting;
   }),
+
+  listNotes: protectedProcedure
+    .input(meetingNotesQuerySchema)
+    .query(async ({ ctx, input }) => {
+      const [ownedMeeting] = await db
+        .select({ id: meetings.id })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!ownedMeeting) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+      }
+
+      return db
+        .select({
+          ...getTableColumns(meetingNotes),
+        })
+        .from(meetingNotes)
+        .where(
+          and(
+            eq(meetingNotes.meetingId, input.meetingId),
+            eq(meetingNotes.userId, ctx.auth.user.id)
+          )
+        )
+        .orderBy(
+          sql`case when ${meetingNotes.timestampMs} is null then 1 else 0 end`,
+          asc(meetingNotes.timestampMs),
+          asc(meetingNotes.createdAt),
+          asc(meetingNotes.id)
+        );
+    }),
+
+  createNote: protectedProcedure
+    .input(meetingNoteCreateSchema)
+    .mutation(async ({ ctx, input }) => {
+      const [ownedMeeting] = await db
+        .select({ id: meetings.id, status: meetings.status })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!ownedMeeting) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+      }
+      if (ownedMeeting.status !== MeetingStatus.Completed) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Notes can only be added to completed meetings",
+        });
+      }
+
+      const [note] = await db
+        .insert(meetingNotes)
+        .values({
+          meetingId: input.meetingId,
+          userId: ctx.auth.user.id,
+          timestampMs: input.timestampMs ?? null,
+          content: input.content,
+        })
+        .returning();
+
+      return note;
+    }),
+
+  updateNote: protectedProcedure
+    .input(meetingNoteUpdateSchema)
+    .mutation(async ({ ctx, input }) => {
+      const [ownedMeeting] = await db
+        .select({ id: meetings.id })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!ownedMeeting) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+      }
+
+      const [note] = await db
+        .update(meetingNotes)
+        .set({
+          content: input.content,
+          ...(input.timestampMs === undefined
+            ? {}
+            : { timestampMs: input.timestampMs }),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(meetingNotes.id, input.id),
+            eq(meetingNotes.meetingId, input.meetingId),
+            eq(meetingNotes.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!note) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Note not found" });
+      }
+      return note;
+    }),
+
+  deleteNote: protectedProcedure
+    .input(meetingNoteDeleteSchema)
+    .mutation(async ({ ctx, input }) => {
+      const [ownedMeeting] = await db
+        .select({ id: meetings.id })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!ownedMeeting) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+      }
+
+      const [note] = await db
+        .delete(meetingNotes)
+        .where(
+          and(
+            eq(meetingNotes.id, input.id),
+            eq(meetingNotes.meetingId, input.meetingId),
+            eq(meetingNotes.userId, ctx.auth.user.id)
+          )
+        )
+        .returning({ id: meetingNotes.id });
+
+      if (!note) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Note not found" });
+      }
+      return note;
+    }),
+
   retrySummaryProcessing: protectedProcedure
     .input(z.object({ id: z.string() }))
     .mutation(async ({ ctx, input }) => {
@@ -1485,6 +1648,11 @@ export const meetingsRouter = createTRPCRouter({
                 eventType: "meeting.cancelled",
                 meeting,
               }),
+            });
+            await emitSlackLifecycleNotification({
+              eventType: "meeting.cancelled",
+              userId: meeting.userId,
+              meetingId: meeting.id,
             });
           },
         },

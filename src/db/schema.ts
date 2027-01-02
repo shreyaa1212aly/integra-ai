@@ -181,6 +181,32 @@ export const meetings = pgTable("meetings", {
   webhookProvisioned: boolean("webhook_provisioned").notNull().default(false),
 });
 
+export const meetingNotes = pgTable(
+  "meeting_notes",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    timestampMs: integer("timestamp_ms"),
+    content: text("content").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("meeting_notes_meeting_user_timestamp_idx").on(
+      table.meetingId,
+      table.userId,
+      table.timestampMs
+    ),
+  ]
+);
+
 // One reusable window per meeting and Stream sender, including after a restart.
 export const askAiRateLimits = pgTable(
   "ask_ai_rate_limits",

@@ -38,6 +38,7 @@ import {
 import {
   type ComplianceAuditLogInput,
   createComplianceReportExport,
+  MAX_HOLD_SNAPSHOT_ROWS,
 } from "./compliance-report";
 import {
   GENERIC_COMPLIANCE_EXPORT_ERROR,
@@ -741,6 +742,11 @@ export const retentionRouter = createTRPCRouter({
     .input(exportComplianceReportSchema)
     .mutation(async ({ ctx, input }) => {
       const userId = ctx.auth.user.id;
+      const holdSnapshotFilter = or(
+        sql`left(${meetingDeletionAudit.action}, 10) = 'legal_hold'`,
+        sql`${meetingDeletionAudit.details} ? 'legalHoldReason'`,
+        sql`${meetingDeletionAudit.details} ? 'legalHold'`
+      );
       try {
         const [
           policy,
@@ -811,6 +817,8 @@ export const retentionRouter = createTRPCRouter({
             .limit(input.auditLimit),
           db
             .select({
+              // Count matching rows before LIMIT in the same database snapshot.
+              snapshotTotal: sql`count(*) over ()`.mapWith(Number),
               id: meetingDeletionAudit.id,
               userId: meetingDeletionAudit.userId,
               actorId: meetingDeletionAudit.actorId,
@@ -825,17 +833,9 @@ export const retentionRouter = createTRPCRouter({
               createdAt: meetingDeletionAudit.createdAt,
             })
             .from(meetingDeletionAudit)
-            .where(
-              and(
-                eq(meetingDeletionAudit.userId, userId),
-                or(
-                  sql`left(${meetingDeletionAudit.action}, 10) = 'legal_hold'`,
-                  sql`${meetingDeletionAudit.details} ? 'legalHoldReason'`,
-                  sql`${meetingDeletionAudit.details} ? 'legalHold'`
-                )
-              )
-            )
-            .orderBy(desc(meetingDeletionAudit.createdAt)),
+            .where(and(eq(meetingDeletionAudit.userId, userId), holdSnapshotFilter))
+            .orderBy(desc(meetingDeletionAudit.createdAt), desc(meetingDeletionAudit.id))
+            .limit(MAX_HOLD_SNAPSHOT_ROWS),
         ]);
 
         const toRequiredUserAudits = (
@@ -865,6 +865,7 @@ export const retentionRouter = createTRPCRouter({
             auditEventsTotal: Number(auditTotalRows[0]?.total ?? 0),
             auditLogs: toRequiredUserAudits(recentAuditRows),
             holdSnapshotAudits: toRequiredUserAudits(holdSnapshotRows),
+            holdReasonSnapshotsTotal: holdSnapshotRows[0]?.snapshotTotal ?? 0,
             auditLimit: input.auditLimit,
           },
           input.format

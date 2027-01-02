@@ -7,6 +7,7 @@ import {
   escapeMarkdownInline,
   formatComplianceExportError,
   GENERIC_COMPLIANCE_EXPORT_ERROR,
+  MAX_HOLD_SNAPSHOT_ROWS,
   redactComplianceData,
   redactComplianceText,
 } from "../compliance-report";
@@ -271,6 +272,76 @@ describe("compliance report export (#334)", () => {
       failed: 1,
       cancelled: 1,
     });
+  });
+
+  it("caps snapshots newest first after filtering by owner and hold action", () => {
+    const holds = Array.from({ length: MAX_HOLD_SNAPSHOT_ROWS + 1 }, (_, i) => ({
+      id: `hold-${i}`,
+      userId: "user-1",
+      action: "legal_hold_enabled",
+      status: "success",
+      createdAt: new Date(NOW.getTime() + i),
+    }));
+    const newest = holds[MAX_HOLD_SNAPSHOT_ROWS];
+    const report = buildComplianceReport({
+      userId: "user-1",
+      policy: getDefaultRetentionPolicy("user-1"),
+      now: NOW,
+      meetings: [],
+      deletionStatusCounts: [],
+      exportStatusCounts: [],
+      auditLogs: [],
+      holdSnapshotAudits: [
+        { ...newest, id: "foreign", userId: "user-2" },
+        { ...newest, id: "unrelated", action: "export_completed" },
+        ...holds,
+      ],
+    });
+
+    assert.equal(report.holdReasonSnapshots.length, MAX_HOLD_SNAPSHOT_ROWS);
+    assert.equal(report.holdReasonSnapshots[0].auditEventId, newest.id);
+    assert.equal(report.holdReasonSnapshots.at(-1)?.auditEventId, "hold-1");
+    assert.equal(report.counts.holdReasonSnapshots, holds.length);
+    assert.equal(report.counts.holdReasonSnapshotsTruncated, true);
+  });
+
+  it("uses the filtered SQL total to distinguish a full page from a truncated one", () => {
+    const input = {
+      userId: "user-1",
+      policy: getDefaultRetentionPolicy("user-1"),
+      now: NOW,
+      meetings: [],
+      deletionStatusCounts: [],
+      exportStatusCounts: [],
+      auditLogs: [],
+      auditEventsTotal: MAX_HOLD_SNAPSHOT_ROWS + 100,
+      holdSnapshotAudits: Array.from({ length: MAX_HOLD_SNAPSHOT_ROWS }, (_, i) => ({
+        id: `hold-${i}`,
+        userId: "user-1",
+        action: "legal_hold_released",
+        status: "success",
+        createdAt: NOW,
+      })),
+    };
+    const exact = createComplianceReportExport(
+      { ...input, holdReasonSnapshotsTotal: MAX_HOLD_SNAPSHOT_ROWS },
+      "markdown"
+    );
+    assert.equal(exact.report.counts.holdReasonSnapshotsTruncated, false);
+    assert.doesNotMatch(exact.content, /Older snapshots were omitted/);
+
+    const total = MAX_HOLD_SNAPSHOT_ROWS + 7;
+    const truncated = createComplianceReportExport(
+      { ...input, holdReasonSnapshotsTotal: total },
+      "markdown"
+    );
+    const { counts } = truncated.report;
+    assert.equal(counts.holdReasonSnapshots, total);
+    assert.equal(counts.holdReasonSnapshotsIncluded, MAX_HOLD_SNAPSHOT_ROWS);
+    assert.equal(counts.holdReasonSnapshotsTruncated, true);
+    assert.equal(counts.auditEventsTotal, input.auditEventsTotal);
+    assert.equal(counts.heldMeetings, 0);
+    assert.ok(truncated.content.includes(`${MAX_HOLD_SNAPSHOT_ROWS} most recent of ${total}`));
   });
 
   it("includes verification hashes without mutating source audit rows", () => {

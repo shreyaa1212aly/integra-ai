@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 
 import { auth } from "@/lib/auth";
+import { normalizeSlackStatusParam } from "@/modules/settings/ui/components/slack-notifications-utils";
 import {
   SessionRecord,
   SettingsView,
@@ -10,7 +11,7 @@ import {
 const Page = async ({
   searchParams,
 }: {
-  searchParams: Promise<{ slack?: string }>;
+  searchParams: Promise<{ slack?: string | string[] }>;
 }) => {
   const requestHeaders = await headers();
   const session = await auth.api.getSession({
@@ -40,7 +41,9 @@ const Page = async ({
       user={session.user}
       currentSessionToken={session.session.token}
       initialSessions={activeSessions}
-      initialSlackStatus={resolvedSearchParams.slack}
+      initialSlackStatus={normalizeSlackStatusParam(
+        resolvedSearchParams.slack
+      )}
     />
   );
 };

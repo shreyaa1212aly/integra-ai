@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 
 import { db } from "@/db";
@@ -14,6 +14,7 @@ import {
   type SlackNotificationEventType,
 } from "../types";
 import {
+  decryptSlackCredentialsWithKeys,
   encryptSlackCredentials,
   getSlackEncryptionSecret,
   getSlackEncryptionSecrets,
@@ -26,7 +27,10 @@ import {
   revokeSlackDestinationWithDeps,
   type SlackIntegrationRow,
 } from "./slack-destination-service";
-import { createDrizzleSlackDeliveryStore } from "./slack-dispatch";
+import {
+  createDrizzleSlackDeliveryStore,
+  revokeSlackIntegrationTx,
+} from "./slack-dispatch";
 import { retrySlackDeliveryById } from "./slack-dispatch-core";
 import { getOAuthRedirectUri } from "./slack-oauth";
 import {
@@ -406,6 +410,52 @@ export const notificationsRouter = createTRPCRouter({
                   eq(slackNotificationDeliveries.status, "pending")
                 )
               );
+          },
+          revokeAndSkipAtomically: revokeSlackIntegrationTx,
+          hasOtherActiveOAuthToken: async ({
+            userId,
+            teamId,
+            excludeIntegrationId,
+            botToken,
+          }) => {
+            const others = await db
+              .select({
+                id: slackIntegrations.id,
+                teamId: slackIntegrations.teamId,
+                encryptedCredentials: slackIntegrations.encryptedCredentials,
+              })
+              .from(slackIntegrations)
+              .where(
+                and(
+                  eq(slackIntegrations.userId, userId),
+                  eq(slackIntegrations.authMode, "oauth"),
+                  eq(slackIntegrations.status, "active"),
+                  ne(slackIntegrations.id, excludeIntegrationId)
+                )
+              );
+
+            if (others.length === 0) {
+              return false;
+            }
+            if (teamId && others.some((row) => row.teamId === teamId)) {
+              return true;
+            }
+            const secrets = getSlackEncryptionSecrets();
+            for (const row of others) {
+              if (!row.encryptedCredentials) continue;
+              try {
+                const creds = decryptSlackCredentialsWithKeys(
+                  row.encryptedCredentials,
+                  secrets
+                );
+                if (creds.authMode === "oauth" && creds.botToken === botToken) {
+                  return true;
+                }
+              } catch {
+                // Ignore rows encrypted with an unavailable key.
+              }
+            }
+            return false;
           },
           getEncryptionSecrets: getSlackEncryptionSecrets,
         },

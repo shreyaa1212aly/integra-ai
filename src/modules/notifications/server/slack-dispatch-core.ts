@@ -56,7 +56,13 @@ export interface SlackDeliveryRecord {
   payloadPreview: Record<string, unknown> | null;
   lastAttemptAt: Date | null;
   sentAt: Date | null;
+  createdAt?: Date | null;
+  updatedAt?: Date | null;
 }
+
+export const DEFAULT_SLACK_PROCESSING_LEASE_MS = 60_000;
+export const DEFAULT_SLACK_PENDING_STALE_MS = 60_000;
+export const MAX_SLACK_RECOVERY_ATTEMPTS = 4;
 
 export interface SlackDeliveryStore {
   getDestinationById(integrationId: string): Promise<SlackDestinationRecord | null>;
@@ -68,11 +74,28 @@ export interface SlackDeliveryStore {
     dedupKey: string;
     eventContext: Record<string, unknown>;
     payloadPreview: Record<string, unknown>;
-  }): Promise<{ claimed: true; deliveryId: string } | { claimed: false }>;
+  }): Promise<
+    | { claimed: true; deliveryId: string }
+    | { claimed: false; reason?: "duplicate" | "revoked" | "not_subscribed" }
+  >;
+  claimDeliveryForSend?(input: {
+    deliveryId: string;
+    userId: string;
+    now: Date;
+    staleBefore: Date;
+  }): Promise<
+    | {
+        outcome: "claimed";
+        delivery: SlackDeliveryRecord;
+        destination: SlackDestinationRecord;
+      }
+    | { outcome: "revoked" | "conflict" | "duplicate" | "not_found" }
+  >;
   claimDeliveryForRetry(input: {
     deliveryId: string;
     userId: string;
     now: Date;
+    staleBefore?: Date;
   }): Promise<SlackDeliveryRecord | null>;
   getDeliveryById(
     deliveryId: string,
@@ -100,6 +123,25 @@ export interface SlackDeliveryStore {
     errorMessage: string;
     now: Date;
   }): Promise<void>;
+  markEnqueueFailed?(
+    deliveryIds: readonly string[],
+    errorMessage: string,
+    now: Date
+  ): Promise<void>;
+  findStaleRecoverableDeliveries?(input: {
+    processingStaleBefore: Date;
+    pendingStaleBefore: Date;
+    limit?: number;
+  }): Promise<SlackDeliveryRecord[]>;
+  reclaimStaleDelivery?(input: {
+    deliveryId: string;
+    expectedAttemptCount: number;
+    expectedStatus: SlackDeliveryStatus;
+    processingStaleBefore: Date;
+    pendingStaleBefore: Date;
+    maxAttempts: number;
+    now: Date;
+  }): Promise<"reclaimed" | "exhausted" | "skipped">;
 }
 
 export type FetchLike = (
@@ -373,6 +415,12 @@ export async function dispatchSlackToDestination(options: {
   });
 
   if (!claimResult.claimed) {
+    if (claimResult.reason === "revoked") {
+      return { outcome: "revoked", retryable: false };
+    }
+    if (claimResult.reason === "not_subscribed") {
+      return { outcome: "not_subscribed", retryable: false };
+    }
     if (options.allowRetryOnExistingFailure) {
       const existing = await store.getDeliveryByDedupKey(
         destination.id,
@@ -400,10 +448,30 @@ export async function dispatchSlackToDestination(options: {
     return { outcome: "duplicate", retryable: false };
   }
 
+  // Re-verify destination status before decrypting/sending so a revocation that
+  // completed concurrently with delivery creation aborts before any HTTP call.
+  const freshDestination = await store.getDestinationById(destination.id);
+  if (
+    !freshDestination ||
+    freshDestination.userId !== event.userId ||
+    freshDestination.status !== "active"
+  ) {
+    await store.markDeliverySkipped({
+      deliveryId: claimResult.deliveryId,
+      errorMessage: "Slack integration revoked before delivery.",
+      now,
+    });
+    return {
+      outcome: "revoked",
+      retryable: false,
+      deliveryId: claimResult.deliveryId,
+    };
+  }
+
   let credentials: SlackStoredCredentials;
   try {
     credentials = decryptSlackCredentialsWithKeys(
-      destination.encryptedCredentials,
+      freshDestination.encryptedCredentials,
       encryptionSecret
     );
   } catch (error) {
@@ -425,19 +493,26 @@ export async function dispatchSlackToDestination(options: {
   }
 
   const result = await sendSlackMessage({
-    destination,
+    destination: freshDestination,
     credentials,
     payload,
     fetchFn: options.fetchFn,
   });
 
   if (result.ok) {
-    await store.markDeliverySent({
-      deliveryId: claimResult.deliveryId,
-      attemptCount: 1,
-      httpStatus: result.httpStatus ?? 200,
-      now,
-    });
+    try {
+      await store.markDeliverySent({
+        deliveryId: claimResult.deliveryId,
+        attemptCount: 1,
+        httpStatus: result.httpStatus ?? 200,
+        now,
+      });
+    } catch (persistError) {
+      console.error("Slack message sent but failed to persist sent status", {
+        deliveryId: claimResult.deliveryId,
+        error: sanitizeErrorForLog(persistError),
+      });
+    }
     return {
       outcome: "sent",
       retryable: false,
@@ -464,8 +539,178 @@ export async function dispatchSlackToDestination(options: {
 }
 
 /**
- * Retries a previously failed delivery for the owning user using an atomic
- * conditional claim (`status = 'failed' -> 'processing'`), guaranteeing
+ * Executes a single pre-claimed delivery row by ID using an atomic
+ * send lease (`status = 'pending'` or expired `'processing'` lease -> `'processing'`)
+ * coordinated with integration revocation.
+ */
+export async function dispatchSlackDeliveryById(options: {
+  store: SlackDeliveryStore;
+  deliveryId: string;
+  userId: string;
+  encryptionSecret: string | readonly string[];
+  fetchFn?: FetchLike;
+  appUrl?: string | null;
+  now?: Date;
+  leaseMs?: number;
+}): Promise<DispatchOutcome> {
+  const { store, deliveryId, userId, encryptionSecret } = options;
+  const now = options.now ?? new Date();
+  const staleBefore = new Date(
+    now.getTime() - (options.leaseMs ?? DEFAULT_SLACK_PROCESSING_LEASE_MS)
+  );
+
+  if (!store.claimDeliveryForSend) {
+    return retrySlackDeliveryById(options);
+  }
+
+  const claim = await store.claimDeliveryForSend({
+    deliveryId,
+    userId,
+    now,
+    staleBefore,
+  });
+
+  if (claim.outcome !== "claimed") {
+    if (claim.outcome === "not_found") {
+      return { outcome: "unauthorized", retryable: false };
+    }
+    return {
+      outcome: claim.outcome,
+      retryable: false,
+      deliveryId,
+    };
+  }
+
+  const { delivery, destination } = claim;
+  const nextAttempt = delivery.attemptCount + 1;
+  let slackAccepted = false;
+
+  try {
+    // Defense-in-depth re-check immediately prior to credential decryption and
+    // outbound HTTP send. Note: once an HTTPS request is already in flight on
+    // the wire, concurrent revocation cannot cancel packets already sent.
+    const latestDestination = await store.getDestinationById(
+      destination.id
+    );
+    if (
+      !latestDestination ||
+      latestDestination.userId !== userId ||
+      latestDestination.status !== "active"
+    ) {
+      await store.markDeliverySkipped({
+        deliveryId: delivery.id,
+        errorMessage: "Slack integration revoked before delivery.",
+        now,
+      });
+      return {
+        outcome: "revoked",
+        retryable: false,
+        deliveryId: delivery.id,
+      };
+    }
+
+    const eventInput = rebuildEventFromDelivery(delivery);
+    const payload = buildSlackNotificationPayload(eventInput, {
+      appUrl: options.appUrl,
+      channelId: latestDestination.channelId,
+    });
+
+    let credentials: SlackStoredCredentials;
+    try {
+      credentials = decryptSlackCredentialsWithKeys(
+        latestDestination.encryptedCredentials,
+        encryptionSecret
+      );
+    } catch (error) {
+      const errorMessage = sanitizeErrorForLog(error);
+      await store.markDeliveryFailed({
+        deliveryId: delivery.id,
+        attemptCount: nextAttempt,
+        httpStatus: null,
+        errorMessage,
+        now,
+      });
+      return {
+        outcome: "failed",
+        retryable: false,
+        deliveryId: delivery.id,
+        httpStatus: null,
+        errorMessage,
+      };
+    }
+
+    const result = await sendSlackMessage({
+      destination: latestDestination,
+      credentials,
+      payload,
+      fetchFn: options.fetchFn,
+    });
+
+    if (result.ok) {
+      slackAccepted = true;
+      await store.markDeliverySent({
+        deliveryId: delivery.id,
+        attemptCount: nextAttempt,
+        httpStatus: result.httpStatus ?? 200,
+        now,
+      });
+      return {
+        outcome: "sent",
+        retryable: false,
+        deliveryId: delivery.id,
+        httpStatus: result.httpStatus,
+      };
+    }
+
+    await store.markDeliveryFailed({
+      deliveryId: delivery.id,
+      attemptCount: nextAttempt,
+      httpStatus: result.httpStatus,
+      errorMessage: result.errorMessage ?? "Slack delivery failed.",
+      now,
+    });
+
+    return {
+      outcome: "failed",
+      retryable: result.retryable,
+      deliveryId: delivery.id,
+      httpStatus: result.httpStatus,
+      errorMessage: result.errorMessage,
+    };
+  } catch (error) {
+    if (slackAccepted) {
+      console.error("Slack message sent but failed to persist sent status", {
+        deliveryId: delivery.id,
+        error: sanitizeErrorForLog(error),
+      });
+      return {
+        outcome: "sent",
+        retryable: false,
+        deliveryId: delivery.id,
+        httpStatus: 200,
+      };
+    }
+    const errorMessage = sanitizeErrorForLog(error);
+    await store.markDeliveryFailed({
+      deliveryId: delivery.id,
+      attemptCount: nextAttempt,
+      httpStatus: null,
+      errorMessage,
+      now,
+    });
+    return {
+      outcome: "failed",
+      retryable: false,
+      deliveryId: delivery.id,
+      httpStatus: null,
+      errorMessage,
+    };
+  }
+}
+
+/**
+ * Retries a previously failed delivery (or reclaims an abandoned `processing`
+ * lease) for the owning user using an atomic conditional claim, guaranteeing
  * concurrent manual or automatic retries cannot send duplicate messages.
  */
 export async function retrySlackDeliveryById(options: {
@@ -476,14 +721,19 @@ export async function retrySlackDeliveryById(options: {
   fetchFn?: FetchLike;
   appUrl?: string | null;
   now?: Date;
+  leaseMs?: number;
 }): Promise<DispatchOutcome> {
   const { store, deliveryId, userId, encryptionSecret } = options;
   const now = options.now ?? new Date();
+  const staleBefore = new Date(
+    now.getTime() - (options.leaseMs ?? DEFAULT_SLACK_PROCESSING_LEASE_MS)
+  );
 
   const claimed = await store.claimDeliveryForRetry({
     deliveryId,
     userId,
     now,
+    staleBefore,
   });
 
   if (!claimed) {
@@ -513,6 +763,7 @@ export async function retrySlackDeliveryById(options: {
   }
 
   const nextAttempt = claimed.attemptCount + 1;
+  let slackAccepted = false;
 
   try {
     const destination = await store.getDestinationById(claimed.integrationId);
@@ -576,6 +827,7 @@ export async function retrySlackDeliveryById(options: {
     });
 
     if (result.ok) {
+      slackAccepted = true;
       await store.markDeliverySent({
         deliveryId: claimed.id,
         attemptCount: nextAttempt,
@@ -606,6 +858,18 @@ export async function retrySlackDeliveryById(options: {
       errorMessage: result.errorMessage,
     };
   } catch (error) {
+    if (slackAccepted) {
+      console.error("Slack retry sent but failed to persist sent status", {
+        deliveryId: claimed.id,
+        error: sanitizeErrorForLog(error),
+      });
+      return {
+        outcome: "sent",
+        retryable: false,
+        deliveryId: claimed.id,
+        httpStatus: 200,
+      };
+    }
     const errorMessage = sanitizeErrorForLog(error);
     await store.markDeliveryFailed({
       deliveryId: claimed.id,
@@ -785,4 +1049,266 @@ export async function emitSlackLifecycleNotificationWith(
     });
     return { enqueued: false };
   }
+}
+
+export interface DurableSlackEnqueueDeps {
+  store: SlackDeliveryStore;
+  findSubscribedDestinations: (
+    userId: string,
+    eventType: SlackNotificationEventType
+  ) => Promise<SlackDestinationRecord[]>;
+  hydrateEvent: (
+    event: SlackInngestEventData
+  ) => Promise<SlackDispatchEventInput | null>;
+  enqueueDeliveryEvents: (
+    items: Array<{ deliveryId: string; userId: string }>
+  ) => Promise<void>;
+  appUrl?: string | null;
+  now?: () => Date;
+  onError?: (meta: { eventType: string; meetingId: string; error: string }) => void;
+}
+
+/**
+ * Durably creates `slack_notification_deliveries` rows for active subscribed
+ * destinations before sending per-destination Inngest delivery events. If
+ * queue submission rejects, the created rows are marked `failed` (`attemptCount = 0`)
+ * so they remain visible in the Delivery Log, manually retryable, and eligible
+ * for scheduled recovery without blocking the calling meeting workflow.
+ */
+export async function emitSlackLifecycleNotificationDurableWith(
+  deps: DurableSlackEnqueueDeps,
+  event: SlackInngestEventData
+): Promise<{
+  enqueued: boolean;
+  deliveryIds: string[];
+  failedDeliveryIds: string[];
+}> {
+  const logError =
+    deps.onError ??
+    ((meta: { eventType: string; meetingId: string; error: string }) =>
+      console.error("Failed to enqueue Slack notification", meta));
+  const now = (deps.now ?? (() => new Date()))();
+
+  try {
+    const destinations = await deps.findSubscribedDestinations(
+      event.userId,
+      event.eventType
+    );
+    if (destinations.length === 0) {
+      return { enqueued: true, deliveryIds: [], failedDeliveryIds: [] };
+    }
+
+    const hydrated = await deps.hydrateEvent(event);
+    if (!hydrated) {
+      return { enqueued: true, deliveryIds: [], failedDeliveryIds: [] };
+    }
+
+    const createdDeliveries: Array<{ deliveryId: string; userId: string }> = [];
+    for (const destination of destinations) {
+      if (
+        destination.userId !== event.userId ||
+        destination.status !== "active" ||
+        !destination.enabledEvents.includes(event.eventType)
+      ) {
+        continue;
+      }
+
+      const dedupKey = buildLifecycleDedupKey(
+        destination.id,
+        event.eventType,
+        event.meetingId,
+        event.lifecycleKey
+      );
+      const payload = buildSlackNotificationPayload(hydrated, {
+        appUrl: deps.appUrl,
+        channelId: destination.channelId,
+      });
+      const claim = await deps.store.claimDelivery({
+        integrationId: destination.id,
+        userId: event.userId,
+        meetingId: event.meetingId,
+        eventType: event.eventType,
+        dedupKey,
+        eventContext: sanitizeEventContext(hydrated),
+        payloadPreview: payload.sanitizedPreview as unknown as Record<
+          string,
+          unknown
+        >,
+      });
+      if (claim.claimed) {
+        createdDeliveries.push({
+          deliveryId: claim.deliveryId,
+          userId: event.userId,
+        });
+      }
+    }
+
+    if (createdDeliveries.length === 0) {
+      return { enqueued: true, deliveryIds: [], failedDeliveryIds: [] };
+    }
+
+    try {
+      await deps.enqueueDeliveryEvents(createdDeliveries);
+      return {
+        enqueued: true,
+        deliveryIds: createdDeliveries.map((d) => d.deliveryId),
+        failedDeliveryIds: [],
+      };
+    } catch (enqueueErr) {
+      const sanitized = sanitizeErrorForLog(enqueueErr);
+      logError({
+        eventType: event.eventType,
+        meetingId: event.meetingId,
+        error: sanitized,
+      });
+
+      const failedIds = createdDeliveries.map((d) => d.deliveryId);
+      if (deps.store.markEnqueueFailed) {
+        await deps.store.markEnqueueFailed(
+          failedIds,
+          `Enqueue failed (${sanitized}). Use Retry or await automatic recovery.`,
+          now
+        );
+      } else {
+        for (const deliveryId of failedIds) {
+          await deps.store.markDeliveryFailed({
+            deliveryId,
+            attemptCount: 0,
+            httpStatus: null,
+            errorMessage: `Enqueue failed (${sanitized}). Use Retry or await automatic recovery.`,
+            now,
+          });
+        }
+      }
+      return {
+        enqueued: false,
+        deliveryIds: [],
+        failedDeliveryIds: failedIds,
+      };
+    }
+  } catch (error) {
+    logError({
+      eventType: event.eventType,
+      meetingId: event.meetingId,
+      error: sanitizeErrorForLog(error),
+    });
+    return { enqueued: false, deliveryIds: [], failedDeliveryIds: [] };
+  }
+}
+
+/**
+ * Recovers abandoned Slack delivery rows whose worker lease expired (`processing`),
+ * whose initial enqueue stalled (`pending`), or whose initial `inngest.send`
+ * failed (`failed` with `attemptCount = 0`).
+ */
+export async function recoverStaleSlackDeliveries(deps: {
+  store: SlackDeliveryStore;
+  enqueueDeliveryEvents: (
+    items: Array<{ deliveryId: string; userId: string; recoveryStamp?: number }>
+  ) => Promise<void>;
+  now?: () => Date;
+  leaseMs?: number;
+  pendingStaleMs?: number;
+  maxAttempts?: number;
+  limit?: number;
+  onError?: (error: unknown) => void;
+}): Promise<{
+  reclaimedProcessing: number;
+  exhaustedProcessing: number;
+  recoveredPending: number;
+  recoveredEnqueueFailed: number;
+}> {
+  if (
+    !deps.store.findStaleRecoverableDeliveries ||
+    !deps.store.reclaimStaleDelivery
+  ) {
+    return {
+      reclaimedProcessing: 0,
+      exhaustedProcessing: 0,
+      recoveredPending: 0,
+      recoveredEnqueueFailed: 0,
+    };
+  }
+
+  const now = (deps.now ?? (() => new Date()))();
+  const processingStaleBefore = new Date(
+    now.getTime() - (deps.leaseMs ?? DEFAULT_SLACK_PROCESSING_LEASE_MS)
+  );
+  const pendingStaleBefore = new Date(
+    now.getTime() - (deps.pendingStaleMs ?? DEFAULT_SLACK_PENDING_STALE_MS)
+  );
+  const maxAttempts = deps.maxAttempts ?? MAX_SLACK_RECOVERY_ATTEMPTS;
+
+  const candidates = await deps.store.findStaleRecoverableDeliveries({
+    processingStaleBefore,
+    pendingStaleBefore,
+    limit: deps.limit ?? 50,
+  });
+
+  const toEnqueue: Array<{
+    deliveryId: string;
+    userId: string;
+    recoveryStamp: number;
+  }> = [];
+  let reclaimedProcessing = 0;
+  let exhaustedProcessing = 0;
+  let recoveredPending = 0;
+  let recoveredEnqueueFailed = 0;
+
+  for (const row of candidates) {
+    const priorStatus = row.status;
+    const outcome = await deps.store.reclaimStaleDelivery({
+      deliveryId: row.id,
+      expectedAttemptCount: row.attemptCount,
+      expectedStatus: priorStatus,
+      processingStaleBefore,
+      pendingStaleBefore,
+      maxAttempts,
+      now,
+    });
+
+    if (outcome === "exhausted") {
+      exhaustedProcessing += 1;
+      continue;
+    }
+    if (outcome !== "reclaimed") {
+      continue;
+    }
+
+    if (priorStatus === "processing") reclaimedProcessing += 1;
+    else if (priorStatus === "pending") recoveredPending += 1;
+    else if (priorStatus === "failed") recoveredEnqueueFailed += 1;
+
+    toEnqueue.push({
+      deliveryId: row.id,
+      userId: row.userId,
+      recoveryStamp: now.getTime(),
+    });
+  }
+
+  if (toEnqueue.length > 0) {
+    try {
+      await deps.enqueueDeliveryEvents(toEnqueue);
+    } catch (error) {
+      deps.onError?.(error);
+      if (deps.store.markEnqueueFailed) {
+        try {
+          await deps.store.markEnqueueFailed(
+            toEnqueue.map((item) => item.deliveryId),
+            "Unable to enqueue recovered Slack delivery.",
+            new Date()
+          );
+        } catch (markError) {
+          deps.onError?.(markError);
+        }
+      }
+    }
+  }
+
+  return {
+    reclaimedProcessing,
+    exhaustedProcessing,
+    recoveredPending,
+    recoveredEnqueueFailed,
+  };
 }

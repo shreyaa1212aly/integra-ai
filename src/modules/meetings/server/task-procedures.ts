@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { meetings, meetingTasks, meetingTaskSuggestions, meetingTaskAudit } from "@/db/schema";
@@ -169,12 +169,25 @@ export const meetingTasksRouter = createTRPCRouter({
     catch { throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Extraction failed. Retry later." }); }
     if (extractedCount > 0) {
       const hash = summaryHash(m.summary);
-      await emitSlackLifecycleNotification({
-        eventType: "meeting.follow_up_tasks_generated",
-        userId: ctx.auth.user.id,
-        meetingId: m.id,
-        lifecycleKey: hash,
-      });
+      const [pendingRow] = await db
+        .select({ value: count() })
+        .from(meetingTaskSuggestions)
+        .where(
+          and(
+            eq(meetingTaskSuggestions.meetingId, m.id),
+            eq(meetingTaskSuggestions.ownerId, ctx.auth.user.id),
+            eq(meetingTaskSuggestions.summaryHash, hash),
+            eq(meetingTaskSuggestions.status, "pending")
+          )
+        );
+      if (Number(pendingRow?.value ?? 0) > 0) {
+        await emitSlackLifecycleNotification({
+          eventType: "meeting.follow_up_tasks_generated",
+          userId: ctx.auth.user.id,
+          meetingId: m.id,
+          lifecycleKey: hash,
+        });
+      }
     }
     return { ok: true };
   }),

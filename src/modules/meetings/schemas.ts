@@ -12,6 +12,54 @@ import { MeetingStatus } from "./types";
 import { hasValidIsoCalendarDate } from "./utils/meeting-schedule";
 
 export const MEETING_NAME_MAX_LENGTH = 200;
+export const MEETING_NOTE_CONTENT_MAX_LENGTH = 2_000;
+export const MEETING_NOTE_TIMESTAMP_MAX_MS = 2_147_483_647;
+
+export const meetingNotesQuerySchema = z.object({
+  meetingId: z.string().min(1),
+});
+
+export const meetingNoteCreateSchema = z.object({
+  meetingId: z.string().min(1),
+  timestampMs: z
+    .number()
+    .int()
+    .min(0)
+    .max(MEETING_NOTE_TIMESTAMP_MAX_MS)
+    .nullable()
+    .optional(),
+  content: z
+    .string()
+    .trim()
+    .min(1, { message: "Note cannot be empty" })
+    .max(MEETING_NOTE_CONTENT_MAX_LENGTH, {
+      message: `Note must be ${MEETING_NOTE_CONTENT_MAX_LENGTH.toLocaleString("en-US")} characters or fewer`,
+    }),
+});
+
+export const meetingNoteUpdateSchema = z.object({
+  id: z.string().min(1),
+  meetingId: z.string().min(1),
+  timestampMs: z
+    .number()
+    .int()
+    .min(0)
+    .max(MEETING_NOTE_TIMESTAMP_MAX_MS)
+    .nullable()
+    .optional(),
+  content: z
+    .string()
+    .trim()
+    .min(1, { message: "Note cannot be empty" })
+    .max(MEETING_NOTE_CONTENT_MAX_LENGTH, {
+      message: `Note must be ${MEETING_NOTE_CONTENT_MAX_LENGTH.toLocaleString("en-US")} characters or fewer`,
+    }),
+});
+
+export const meetingNoteDeleteSchema = z.object({
+  id: z.string().min(1),
+  meetingId: z.string().min(1),
+});
 
 export const meetingsInsertSchema = z.object({
   name: z

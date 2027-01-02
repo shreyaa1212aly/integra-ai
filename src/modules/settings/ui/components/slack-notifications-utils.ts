@@ -34,17 +34,40 @@ export const OAUTH_BANNER_MESSAGES: Record<string, OAuthBannerMessage> = {
   },
 };
 
-export function getOAuthBannerMessage(
-  status: string | undefined
-): OAuthBannerMessage | null {
-  const normalized = status?.trim();
-  if (!normalized) return null;
-  return (
-    OAUTH_BANNER_MESSAGES[normalized] ?? {
-      type: "error",
-      text: "Slack authorization did not complete cleanly. Please try again.",
+export function normalizeSlackStatusParam(
+  value: string | string[] | null | undefined
+): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed || undefined;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string" && item.trim()) {
+        return item.trim();
+      }
     }
-  );
+  }
+  return undefined;
+}
+
+export function getOAuthBannerMessage(
+  status: unknown
+): OAuthBannerMessage | null {
+  const normalized =
+    typeof status === "string"
+      ? status.trim()
+      : Array.isArray(status)
+        ? normalizeSlackStatusParam(status)
+        : undefined;
+  if (!normalized) return null;
+  if (Object.hasOwn(OAUTH_BANNER_MESSAGES, normalized)) {
+    return OAUTH_BANNER_MESSAGES[normalized];
+  }
+  return {
+    type: "error",
+    text: "Slack authorization did not complete cleanly. Please try again.",
+  };
 }
 
 /**

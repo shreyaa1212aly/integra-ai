@@ -162,6 +162,27 @@ export interface RevokeDestinationDeps {
     userId: string,
     now: Date
   ) => Promise<void>;
+  /**
+   * Optional transactional helper that revokes the integration and skips its
+   * pending deliveries atomically under the same per-integration lock used by
+   * send admission.
+   */
+  revokeAndSkipAtomically?: (
+    id: string,
+    userId: string,
+    now: Date
+  ) => Promise<SlackIntegrationRow | null>;
+  /**
+   * Checks whether another active OAuth integration for the same user shares
+   * the same workspace (`teamId`) or bot token so `auth.revoke` is only called
+   * when disconnecting the last active destination for that workspace token.
+   */
+  hasOtherActiveOAuthToken?: (input: {
+    userId: string;
+    teamId: string | null;
+    excludeIntegrationId: string;
+    botToken: string;
+  }) => Promise<boolean>;
   getEncryptionSecrets: () => string | readonly string[];
   fetchFn?: FetchLike;
   revokeTimeoutMs?: number;
@@ -183,20 +204,27 @@ export async function revokeSlackDestinationWithDeps(
 
   // Always revoke and wipe encrypted credentials locally first so local
   // cancellation and credential deletion are guaranteed even if remote
-  // Slack auth.revoke fails, times out, or the key changed.
-  const revoked = await deps.markIntegrationRevoked(
-    input.id,
-    input.userId,
-    now
-  );
-  if (!revoked) {
-    throw new TRPCError({
-      code: "NOT_FOUND",
-      message: "Active Slack destination not found.",
-    });
+  // Slack auth.revoke fails, times out, or is skipped because another active
+  // destination shares the workspace bot token.
+  let revoked: SlackIntegrationRow | null;
+  if (deps.revokeAndSkipAtomically) {
+    revoked = await deps.revokeAndSkipAtomically(input.id, input.userId, now);
+    if (!revoked) {
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "Active Slack destination not found.",
+      });
+    }
+  } else {
+    revoked = await deps.markIntegrationRevoked(input.id, input.userId, now);
+    if (!revoked) {
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "Active Slack destination not found.",
+      });
+    }
+    await deps.markPendingDeliveriesSkipped(revoked.id, input.userId, now);
   }
-
-  await deps.markPendingDeliveriesSkipped(revoked.id, input.userId, now);
 
   if (existing.authMode === "oauth" && existing.encryptedCredentials) {
     try {
@@ -205,16 +233,27 @@ export async function revokeSlackDestinationWithDeps(
         deps.getEncryptionSecrets()
       );
       if (credentials.authMode === "oauth") {
-        const revokeResult = await revokeSlackOAuthToken({
-          botToken: credentials.botToken,
-          fetchFn: deps.fetchFn,
-          timeoutMs: deps.revokeTimeoutMs ?? 5_000,
-        });
-        if (!revokeResult.ok && revokeResult.errorMessage) {
-          console.warn("Best-effort Slack auth.revoke did not succeed", {
-            integrationId: revoked.id,
-            reason: revokeResult.errorMessage,
+        const sharedWithOtherActive = deps.hasOtherActiveOAuthToken
+          ? await deps.hasOtherActiveOAuthToken({
+              userId: input.userId,
+              teamId: existing.teamId,
+              excludeIntegrationId: revoked.id,
+              botToken: credentials.botToken,
+            })
+          : false;
+
+        if (!sharedWithOtherActive) {
+          const revokeResult = await revokeSlackOAuthToken({
+            botToken: credentials.botToken,
+            fetchFn: deps.fetchFn,
+            timeoutMs: deps.revokeTimeoutMs ?? 5_000,
           });
+          if (!revokeResult.ok && revokeResult.errorMessage) {
+            console.warn("Best-effort Slack auth.revoke did not succeed", {
+              integrationId: revoked.id,
+              reason: revokeResult.errorMessage,
+            });
+          }
         }
       }
     } catch {

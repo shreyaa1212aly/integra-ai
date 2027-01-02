@@ -10,7 +10,7 @@ const ROOT = path.resolve(process.cwd());
 const DRIZZLE_DIR = path.join(ROOT, "drizzle");
 
 describe("Slack notifications SQL migration and Drizzle schema parity", () => {
-  it("uses SQL-only migrations with 0014_slack_notifications.sql and no prefix collisions", () => {
+  it("uses SQL-only migrations with 0015_slack_notifications.sql and no prefix collisions", () => {
     assert.strictEqual(
       existsSync(path.join(DRIZZLE_DIR, "0004_slack_notifications.sql")),
       false,
@@ -20,6 +20,11 @@ describe("Slack notifications SQL migration and Drizzle schema parity", () => {
       existsSync(path.join(DRIZZLE_DIR, "0008_slack_notifications.sql")),
       false,
       "Outdated 0008_slack_notifications.sql must not collide with 0008_pii_redaction_preferences.sql"
+    );
+    assert.strictEqual(
+      existsSync(path.join(DRIZZLE_DIR, "0014_slack_notifications.sql")),
+      false,
+      "0014_slack_notifications.sql must be renumbered to avoid colliding with 0014_meeting_notes.sql"
     );
     assert.strictEqual(
       existsSync(path.join(DRIZZLE_DIR, "meta", "_journal.json")),
@@ -39,7 +44,8 @@ describe("Slack notifications SQL migration and Drizzle schema parity", () => {
       "0011_email_notification_preferences.sql",
       "0012_agent_prompt_versions.sql",
       "0013_meeting_series.sql",
-      "0014_slack_notifications.sql",
+      "0014_meeting_notes.sql",
+      "0015_slack_notifications.sql",
     ]) {
       assert.ok(files.includes(expected), `Expected migration ${expected}`);
     }
@@ -56,11 +62,16 @@ describe("Slack notifications SQL migration and Drizzle schema parity", () => {
       1,
       "0014 prefix must be unique"
     );
+    assert.strictEqual(
+      prefixCounts.get("0015"),
+      1,
+      "0015 prefix must be unique"
+    );
   });
 
-  it("defines all enums, tables, partial unique OAuth index, and OAuth state table in 0014 SQL", () => {
+  it("defines all enums, tables, partial unique OAuth index, and OAuth state table in 0015 SQL", () => {
     const sqlText = readFileSync(
-      path.join(DRIZZLE_DIR, "0014_slack_notifications.sql"),
+      path.join(DRIZZLE_DIR, "0015_slack_notifications.sql"),
       "utf8"
     );
 
@@ -95,7 +106,7 @@ describe("Slack notifications SQL migration and Drizzle schema parity", () => {
     );
   });
 
-  it("matches Drizzle schema definitions and preserves upstream #286/#287/#288/#290 tables", () => {
+  it("matches Drizzle schema definitions and preserves upstream tables through #373", () => {
     assert.deepStrictEqual(schema.slackDeliveryStatus.enumValues, [
       "pending",
       "processing",
@@ -133,7 +144,7 @@ describe("Slack notifications SQL migration and Drizzle schema parity", () => {
     const deliveriesCfg = getTableConfig(schema.slackNotificationDeliveries);
     assert.strictEqual(deliveriesCfg.name, "slack_notification_deliveries");
 
-    // Preserve upstream #286, #287, #288, #290, and subsequent tables
+    // Preserve upstream #286, #287, #288, #290, #333, #373, #382 tables
     assert.strictEqual(
       getTableConfig(schema.meetingAccessPolicies).name,
       "meeting_access_policies"
@@ -157,6 +168,10 @@ describe("Slack notifications SQL migration and Drizzle schema parity", () => {
     assert.strictEqual(
       getTableConfig(schema.meetingSeries).name,
       "meeting_series"
+    );
+    assert.strictEqual(
+      getTableConfig(schema.meetingNotes).name,
+      "meeting_notes"
     );
   });
 });

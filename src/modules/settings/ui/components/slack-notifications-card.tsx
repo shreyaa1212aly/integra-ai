@@ -612,6 +612,25 @@ export const SlackNotificationsCard = ({
                 <p className="text-sm text-muted-foreground">
                   Loading Slack destinations…
                 </p>
+              ) : destinationsQuery.isError ? (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive"
+                >
+                  <span>
+                    {destinationsQuery.error?.message ||
+                      "Unable to load Slack destinations."}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void destinationsQuery.refetch()}
+                  >
+                    <RefreshCwIcon className="size-3.5" />
+                    Retry
+                  </Button>
+                </div>
               ) : (destinationsQuery.data ?? []).length === 0 ? (
                 <p className="text-sm text-muted-foreground">
                   No Slack destinations configured yet.
@@ -635,6 +654,25 @@ export const SlackNotificationsCard = ({
             </p>
             {previewsQuery.isPending ? (
               <p className="text-sm text-muted-foreground">Loading previews…</p>
+            ) : previewsQuery.isError ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive"
+              >
+                <span>
+                  {previewsQuery.error?.message ||
+                    "Unable to load Slack payload previews."}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void previewsQuery.refetch()}
+                >
+                  <RefreshCwIcon className="size-3.5" />
+                  Retry
+                </Button>
+              </div>
             ) : (
               (previewsQuery.data ?? []).map((preview) => {
                 const meta =
@@ -670,6 +708,25 @@ export const SlackNotificationsCard = ({
               <p className="text-sm text-muted-foreground">
                 Loading delivery history…
               </p>
+            ) : deliveriesQuery.isError ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive"
+              >
+                <span>
+                  {deliveriesQuery.error?.message ||
+                    "Unable to load Slack delivery history."}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void deliveriesQuery.refetch()}
+                >
+                  <RefreshCwIcon className="size-3.5" />
+                  Retry
+                </Button>
+              </div>
             ) : (deliveriesQuery.data ?? []).length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 No Slack notifications have been dispatched yet.

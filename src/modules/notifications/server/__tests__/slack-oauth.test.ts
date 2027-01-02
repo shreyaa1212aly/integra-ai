@@ -179,7 +179,7 @@ describe("Slack OAuth start and callback state/cookie/replay/uniqueness protecti
 
     const stateToken = new URL(start.authorizeUrl).searchParams.get("state")!;
 
-    // Cookie mismatch is rejected before consuming state
+    // Cookie mismatch is rejected before consuming state and preserves the newer flow's cookie
     const badCookie = await handleSlackOAuthCallbackWithDeps(
       { ...harness.callbackDeps, nowMs: () => now + 1_000 },
       {
@@ -190,8 +190,21 @@ describe("Slack OAuth start and callback state/cookie/replay/uniqueness protecti
       }
     );
     assert.strictEqual(badCookie.status, "invalid_state");
-    assert.strictEqual(badCookie.clearCookie, true);
+    assert.strictEqual(badCookie.clearCookie, false);
     assert.strictEqual(harness.exchangeCalls.length, 0);
+
+    // Same-flow invalid/cancelled request clears only its matching cookie
+    const sameFlowCancelled = await handleSlackOAuthCallbackWithDeps(
+      { ...harness.callbackDeps, nowMs: () => now + 1_000 },
+      {
+        userId: "user_1",
+        oauthError: "access_denied",
+        state: stateToken,
+        cookieNonce: "nonce_race_1",
+      }
+    );
+    assert.strictEqual(sameFlowCancelled.status, "cancelled");
+    assert.strictEqual(sameFlowCancelled.clearCookie, true);
 
     // Wrong user is rejected
     const wrongUser = await handleSlackOAuthCallbackWithDeps(

@@ -11,12 +11,12 @@ Integra.AI encrypts stored Slack Incoming Webhook URLs and OAuth bot tokens at r
 ## Zero-Downtime Key Rotation Procedure
 
 1. Generate a new high-entropy secret (e.g. `openssl rand -hex 32`).
-2. Set `SLACK_ENCRYPTION_KEY_PREVIOUS` to the current `SLACK_ENCRYPTION_KEY` value.
-3. Set `SLACK_ENCRYPTION_KEY` to the newly generated secret and deploy.
+2. For rolling/overlapping deployments, first add the new secret to `SLACK_ENCRYPTION_KEY_PREVIOUS` (comma-separated alongside any retired keys) and deploy so all active workers can already decrypt rows encrypted with the new key.
+3. Promote the new secret to `SLACK_ENCRYPTION_KEY`, keep the old secret in `SLACK_ENCRYPTION_KEY_PREVIOUS`, and deploy.
    - New webhook/OAuth connections are encrypted with the new `SLACK_ENCRYPTION_KEY`.
    - Existing connections transparently decrypt using `SLACK_ENCRYPTION_KEY_PREVIOUS`.
-4. Re-encrypt or re-connect active destinations (or run a maintenance script using `decryptSlackCredentialsWithKeys` + `encryptSlackCredentials`) so all rows use the new primary key.
-5. Remove `SLACK_ENCRYPTION_KEY_PREVIOUS` once no active rows rely on the retired key.
+4. Re-encrypt active rows in place (for example via a maintenance script using `decryptSlackCredentialsWithKeys` + `encryptSlackCredentials`), or add replacement destinations, verify preferences, and revoke the old destinations so no active rows continue to depend on the retired key.
+5. Remove the retired key from `SLACK_ENCRYPTION_KEY_PREVIOUS` once all active rows use the new primary key.
 
 ## Rotating `SLACK_OAUTH_STATE_SECRET`
 

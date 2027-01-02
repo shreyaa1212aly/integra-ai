@@ -238,6 +238,28 @@ export interface SlackOAuthCallbackResult {
   clearCookie: boolean;
 }
 
+function shouldClearNonceCookie(options: {
+  state?: string | null;
+  cookieNonce?: string | null;
+  stateSecret?: string;
+  userId: string;
+}): boolean {
+  const cookieNonce = options.cookieNonce?.trim() || "";
+  const state = options.state?.trim() || "";
+  if (!cookieNonce || !state || !options.stateSecret) {
+    return false;
+  }
+
+  // Verify signature without failing on TTL so an expired callback from the
+  // same OAuth attempt clears its own cookie while an older/mismatched tab
+  // never clobbers a newer OAuth flow's active cookie.
+  const verified = verifySlackOAuthState(state, options.stateSecret, 0);
+  if (!verified.ok || verified.payload.userId !== options.userId) {
+    return false;
+  }
+  return constantTimeEqualStrings(cookieNonce, verified.payload.nonce);
+}
+
 export async function handleSlackOAuthCallbackWithDeps(
   deps: SlackOAuthCallbackDeps,
   params: {
@@ -250,12 +272,26 @@ export async function handleSlackOAuthCallbackWithDeps(
 ): Promise<SlackOAuthCallbackResult> {
   const appOrigin = deps.getAppOrigin();
 
+  let stateSecret: string | undefined;
+  try {
+    stateSecret = deps.getStateSecret();
+  } catch {
+    stateSecret = undefined;
+  }
+
+  const ownsCookie = shouldClearNonceCookie({
+    state: params.state,
+    cookieNonce: params.cookieNonce,
+    stateSecret,
+    userId: params.userId,
+  });
+
   if (params.oauthError) {
     return {
       ok: false,
       status: "cancelled",
       redirectTo: buildSettingsRedirectUrl("cancelled", appOrigin),
-      clearCookie: true,
+      clearCookie: ownsCookie,
     };
   }
 
@@ -266,19 +302,16 @@ export async function handleSlackOAuthCallbackWithDeps(
       ok: false,
       status: "invalid_request",
       redirectTo: buildSettingsRedirectUrl("invalid_request", appOrigin),
-      clearCookie: true,
+      clearCookie: ownsCookie,
     };
   }
 
-  let stateSecret: string;
-  try {
-    stateSecret = deps.getStateSecret();
-  } catch {
+  if (!stateSecret) {
     return {
       ok: false,
       status: "server_error",
       redirectTo: buildSettingsRedirectUrl("server_error", appOrigin),
-      clearCookie: true,
+      clearCookie: false,
     };
   }
 
@@ -296,7 +329,7 @@ export async function handleSlackOAuthCallbackWithDeps(
       ok: false,
       status: "invalid_state",
       redirectTo: buildSettingsRedirectUrl("invalid_state", appOrigin),
-      clearCookie: true,
+      clearCookie: ownsCookie,
     };
   }
 
@@ -312,7 +345,7 @@ export async function handleSlackOAuthCallbackWithDeps(
       ok: false,
       status: "server_error",
       redirectTo: buildSettingsRedirectUrl("server_error", appOrigin),
-      clearCookie: true,
+      clearCookie: ownsCookie,
     };
   }
 
@@ -321,7 +354,7 @@ export async function handleSlackOAuthCallbackWithDeps(
       ok: false,
       status: "invalid_state",
       redirectTo: buildSettingsRedirectUrl("invalid_state", appOrigin),
-      clearCookie: true,
+      clearCookie: ownsCookie,
     };
   }
 
@@ -333,7 +366,7 @@ export async function handleSlackOAuthCallbackWithDeps(
       ok: false,
       status: "not_configured",
       redirectTo: buildSettingsRedirectUrl("not_configured", appOrigin),
-      clearCookie: true,
+      clearCookie: ownsCookie,
     };
   }
 
@@ -345,7 +378,7 @@ export async function handleSlackOAuthCallbackWithDeps(
       ok: false,
       status: "server_error",
       redirectTo: buildSettingsRedirectUrl("server_error", appOrigin),
-      clearCookie: true,
+      clearCookie: ownsCookie,
     };
   }
 
@@ -362,7 +395,7 @@ export async function handleSlackOAuthCallbackWithDeps(
       ok: false,
       status: "oauth_failed",
       redirectTo: buildSettingsRedirectUrl("oauth_failed", appOrigin),
-      clearCookie: true,
+      clearCookie: ownsCookie,
     };
   }
 
@@ -391,7 +424,7 @@ export async function handleSlackOAuthCallbackWithDeps(
       ok: false,
       status: "server_error",
       redirectTo: buildSettingsRedirectUrl("server_error", appOrigin),
-      clearCookie: true,
+      clearCookie: ownsCookie,
     };
   }
 
@@ -399,7 +432,7 @@ export async function handleSlackOAuthCallbackWithDeps(
     ok: true,
     status: "connected",
     redirectTo: buildSettingsRedirectUrl("connected", appOrigin),
-    clearCookie: true,
+    clearCookie: ownsCookie,
   };
 }
 

@@ -58,22 +58,34 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-async function fetchWithTimeout(
+async function fetchJsonWithTimeout<T>(
   url: string,
   init: RequestInit,
   options?: { fetchFn?: FetchLike; timeoutMs?: number }
-): Promise<Response> {
+): Promise<{ status: number; ok: boolean; data: T | null }> {
   const fetchFn = options?.fetchFn ?? fetch;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_SLACK_API_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    return await fetchFn(url, {
+    const response = await fetchFn(url, {
       ...init,
       redirect: "error",
       signal: controller.signal,
     });
+    // Keep the timeout timer active while reading/parsing the response body so
+    // a stalled body stream cannot hang past the configured timeout.
+    let data: T | null = null;
+    try {
+      data = (await response.json()) as T;
+    } catch (parseError) {
+      if (isAbortError(parseError) || controller.signal.aborted) {
+        throw parseError;
+      }
+      data = null;
+    }
+    return { status: response.status, ok: response.ok, data };
   } catch (error) {
     if (isAbortError(error)) {
       throw new SlackApiError("Slack API request timed out.", {
@@ -116,7 +128,12 @@ export async function fetchSlackOAuthChannels(options: {
       url.searchParams.set("cursor", cursor);
     }
 
-    const response = await fetchWithTimeout(
+    const response = await fetchJsonWithTimeout<{
+      ok?: boolean;
+      error?: string;
+      channels?: Array<{ id?: string; name?: string; is_private?: boolean }>;
+      response_metadata?: { next_cursor?: string };
+    }>(
       url.toString(),
       {
         method: "GET",
@@ -130,12 +147,7 @@ export async function fetchSlackOAuthChannels(options: {
       }
     );
 
-    const data = (await response.json().catch(() => null)) as {
-      ok?: boolean;
-      error?: string;
-      channels?: Array<{ id?: string; name?: string; is_private?: boolean }>;
-      response_metadata?: { next_cursor?: string };
-    } | null;
+    const data = response.data;
 
     if (!response.ok || !data?.ok || !Array.isArray(data.channels)) {
       const slackCode = data?.error ? String(data.error) : null;
@@ -192,7 +204,13 @@ export async function exchangeSlackOAuthCode(options: {
   fetchFn?: FetchLike;
   timeoutMs?: number;
 }): Promise<SlackOAuthTokenResult> {
-  const response = await fetchWithTimeout(
+  const response = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    error?: string;
+    access_token?: string;
+    team?: { id?: string; name?: string };
+    incoming_webhook?: { channel_id?: string; channel?: string };
+  }>(
     SLACK_OAUTH_ACCESS_URL,
     {
       method: "POST",
@@ -212,13 +230,7 @@ export async function exchangeSlackOAuthCode(options: {
     }
   );
 
-  const data = (await response.json().catch(() => null)) as {
-    ok?: boolean;
-    error?: string;
-    access_token?: string;
-    team?: { id?: string; name?: string };
-    incoming_webhook?: { channel_id?: string; channel?: string };
-  } | null;
+  const data = response.data;
 
   if (!response.ok || !data?.ok || !data.access_token) {
     const slackCode = data?.error ? String(data.error) : null;
@@ -259,7 +271,10 @@ export async function revokeSlackOAuthToken(options: {
   timeoutMs?: number;
 }): Promise<{ ok: boolean; errorMessage: string | null }> {
   try {
-    const response = await fetchWithTimeout(
+    const response = await fetchJsonWithTimeout<{
+      ok?: boolean;
+      error?: string;
+    }>(
       SLACK_AUTH_REVOKE_URL,
       {
         method: "POST",
@@ -275,10 +290,7 @@ export async function revokeSlackOAuthToken(options: {
       }
     );
 
-    const data = (await response.json().catch(() => null)) as {
-      ok?: boolean;
-      error?: string;
-    } | null;
+    const data = response.data;
 
     if (response.ok && data?.ok === true) {
       return { ok: true, errorMessage: null };

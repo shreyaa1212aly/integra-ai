@@ -10,6 +10,7 @@ const MAX_SUMMARY_PREVIEW_CHARS = 320;
 const MAX_TASK_TITLE_CHARS = 140;
 const MAX_TASKS_IN_MESSAGE = 5;
 const MAX_ERROR_MESSAGE_CHARS = 300;
+export const MAX_SECTION_MRKDWN_CHARS = 3000;
 
 const SENSITIVE_PATTERNS: Array<[RegExp, string]> = [
   [/https:\/\/hooks\.slack(?:-gov)?\.com\/services\/\S+/gi, "[redacted-webhook-url]"],
@@ -86,17 +87,71 @@ function sanitizeField(value: string, maxChars: number): string {
   return escapeSlackMrkdwn(truncateText(redactSensitiveText(value), maxChars));
 }
 
-function sanitizeSummaryExcerpt(summary: string | null | undefined): string | null {
+/**
+ * Removes complete fenced code blocks and any trailing unclosed fenced code
+ * block so truncation can never expose partial fenced transcript/code content.
+ */
+export function stripFencedCodeBlocks(value: string): string {
+  return value.replace(/```[\s\S]*?```/g, "").replace(/```[\s\S]*$/g, "");
+}
+
+/**
+ * Strips fenced blocks and markdown headings, redacts sensitive values, and
+ * truncates to `MAX_SUMMARY_PREVIEW_CHARS` without mrkdwn escaping (so stored
+ * retry context can be escaped cleanly once when rendering Slack blocks).
+ */
+export function prepareSummaryExcerptUnescaped(
+  summary: string | null | undefined
+): string | null {
   if (!summary) return null;
-  // Strip markdown headings/formatting noise so notifications show a clean,
-  // high-level excerpt without leaking raw transcript blocks or long dumps.
-  const withoutHeadings = summary
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/```[\s\S]*?```/g, "")
-    .trim();
+  const withoutFences = stripFencedCodeBlocks(summary);
+  const withoutHeadings = withoutFences.replace(/^#{1,6}\s+/gm, "").trim();
   const redacted = redactSensitiveText(withoutHeadings);
   if (!redacted) return null;
-  return escapeSlackMrkdwn(truncateText(redacted, MAX_SUMMARY_PREVIEW_CHARS));
+  return truncateText(redacted, MAX_SUMMARY_PREVIEW_CHARS);
+}
+
+function sanitizeSummaryExcerpt(summary: string | null | undefined): string | null {
+  const prepared = prepareSummaryExcerptUnescaped(summary);
+  if (!prepared) return null;
+  return escapeSlackMrkdwn(prepared);
+}
+
+/**
+ * Bounds Slack `section` mrkdwn text after escaping without splitting an XML
+ * character entity (`&amp;`, `&lt;`, `&gt;`), while preserving the trailing
+ * meeting link line when present.
+ */
+export function boundEscapedSectionText(
+  lines: readonly string[],
+  linkLine: string | null,
+  maxChars: number = MAX_SECTION_MRKDWN_CHARS
+): string {
+  const body = lines.join("\n");
+  const full = linkLine ? (body ? `${body}\n${linkLine}` : linkLine) : body;
+  if (full.length <= maxChars) {
+    return full;
+  }
+
+  const suffix = linkLine ? `\n${linkLine}` : "";
+  if (suffix.length >= maxChars) {
+    return linkLine ? linkLine.slice(0, maxChars) : "";
+  }
+
+  const budget = Math.max(0, maxChars - suffix.length - 1);
+  let cut = body.slice(0, budget);
+  // Avoid cutting inside an escaped entity (`&amp;`, `&lt;`, `&gt;`) or a
+  // `<url|label>` link token.
+  const lastAmp = cut.lastIndexOf("&");
+  if (lastAmp !== -1 && !cut.slice(lastAmp).includes(";")) {
+    cut = cut.slice(0, lastAmp);
+  }
+  const lastOpenAngle = cut.lastIndexOf("<");
+  if (lastOpenAngle !== -1 && !cut.slice(lastOpenAngle).includes(">")) {
+    cut = cut.slice(0, lastOpenAngle);
+  }
+  const boundedBody = `${cut.trimEnd()}…`;
+  return `${boundedBody}${suffix}`;
 }
 
 function formatDurationMinutes(durationSeconds: number | null | undefined): string | null {
@@ -189,9 +244,7 @@ export function buildSlackNotificationPayload(
     }
   }
 
-  if (linkLine) {
-    bodyLines.push(linkLine);
-  }
+  const sectionText = boundEscapedSectionText(bodyLines, linkLine);
 
   const blocks: SlackBlock[] = [
     {
@@ -205,7 +258,7 @@ export function buildSlackNotificationPayload(
       type: "section",
       text: {
         type: "mrkdwn",
-        text: bodyLines.join("\n"),
+        text: sectionText,
       },
     },
     {
@@ -332,12 +385,7 @@ export function sanitizeEventContext(
       Number.isFinite(event.durationSeconds)
         ? event.durationSeconds
         : null,
-    summaryPreview: event.summaryPreview
-      ? truncateText(
-          redactSensitiveText(event.summaryPreview),
-          MAX_SUMMARY_PREVIEW_CHARS
-        )
-      : null,
+    summaryPreview: prepareSummaryExcerptUnescaped(event.summaryPreview),
     followUpTasks: (event.followUpTasks ?? [])
       .slice(0, MAX_TASKS_IN_MESSAGE)
       .map((task) => ({
